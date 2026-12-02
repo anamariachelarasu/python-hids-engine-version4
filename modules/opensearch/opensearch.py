@@ -1,5 +1,6 @@
 import logging
-from typing import Any, Dict, List, Optional, Iterator
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Iterator, Tuple
 from modules.parser.events import read_events
 import orjson
 import requests
@@ -46,6 +47,17 @@ HIDS_ALERTS_MAPPING = {
     }
 }
 
+#result of one flush
+@dataclass
+class FlushResult:
+    sent: int = 0       #indexed by opensearch
+    rejected: int = 0   #refused for good (e.g. mapping error): sending them again would fail the same way, they are dropped
+    pending: int = 0    #transient failure (network, http error, 429 / 5xx): put back in the buffer for the next flush
+
+    @property
+    def ok(self) -> bool:
+        return self.pending == 0
+
 #connectivity check and opensearch node identification    -- ping
 class OpenSearchConnector:
     def __init__(self, url: str = "http://localhost:9200", index_name: str = "hids-alerts", username: Optional[str] = None,
@@ -78,7 +90,8 @@ class OpenSearchConnector:
             self.session.cert = (client_cert, client_key)
 
         self.session.headers.update({"Content-Type": "application/json"})
-        self.buffer: List[Dict[str, Any]] = []
+        #(document _id or None, alert)
+        self.buffer: List[Tuple[Optional[str], Dict[str, Any]]] = []
         #lock for thread-safe access to alert buffer
         self._buffer_lock = threading.Lock()
 
@@ -89,7 +102,9 @@ class OpenSearchConnector:
         self.close()
 
     def close(self):
-        self.flush()
+        res = self.flush()
+        if res.pending:
+            log.error(f"close: {res.pending} alerts could not be delivered to opensearch and are lost")
         self.session.close()
 
     def ping(self) -> bool:
@@ -144,35 +159,52 @@ class OpenSearchConnector:
             log.warning(f"init_index failed: {e}")
             return False
 
-    #append the alert in the list and checks if the list is full
-    #returns number of successfully sent alerts
-    def buffer_alert(self, alert_dict: Dict[str, Any], batch_size: int = 100) -> int:
+    #append the alert in the list and flush when the list is full
+    #doc_id = fixed document _id: an alert sent again overwrites itself in opensearch instead of being duplicated
+    #returns the result of the automatic flush, or None when nothing was sent
+    def buffer_alert(self, alert_dict: Dict[str, Any], batch_size: int = 100, doc_id: Optional[str] = None) -> Optional[FlushResult]:
         should_flush = False
         #protect buffer writes and length check across concurrent threads
         with self._buffer_lock:
-            self.buffer.append(alert_dict)
+            self.buffer.append((doc_id, alert_dict))
             if len(self.buffer) >= batch_size:
                 should_flush = True
 
         if should_flush:
             return self.flush()
-        return 0
+        return None
 
-    def flush(self) -> int:
-        #copy and clear the buffer automatically so network i/o doesn't block other threads
+    #puts alerts that were not delivered back at the front of the buffer (keeps their order)
+    def _requeue(self, entries: List[Tuple[Optional[str], Dict[str, Any]]]) -> None:
+        with self._buffer_lock:
+            self.buffer[0:0] = entries
+
+    #drops the buffered alerts, for a caller that will produce them again (a time window that is processed again)
+    def discard_buffer(self) -> int:
+        with self._buffer_lock:
+            n = len(self.buffer)
+            self.buffer.clear()
+        return n
+
+    #sends the buffered alerts through _bulk.
+    #the batch is taken out of the buffer while the request runs (so network i/o doesn't block other threads), but an alert
+    #is only dropped once opensearch answered for it: on a network error, an http error or a transient per-document error
+    #(429 / 5xx) it goes back into the buffer and the next flush sends it again
+    def flush(self) -> FlushResult:
         with self._buffer_lock:
             #empty buffer
             if not self.buffer:
-                return 0
+                return FlushResult()
             batch = list(self.buffer)
             self.buffer.clear()
 
-
         #build the NDJSON body --> doing this because _bulk doen't accept a normal JSON
-        action_header = orjson.dumps({"index": {"_index": self.index_name}})
         lines: List[bytes] = []
-        for alert in batch:
-            lines.append(action_header)
+        for doc_id, alert in batch:
+            action: Dict[str, Any] = {"_index": self.index_name}
+            if doc_id:
+                action["_id"] = doc_id
+            lines.append(orjson.dumps({"index": action}))
             lines.append(orjson.dumps(alert))
 
         #adds \newline between lines and at the end of request you need to add the newline, otherwise _bulk rejects the request
@@ -184,26 +216,50 @@ class OpenSearchConnector:
             #we overwrite the ({"Content-Type": "application/json"})
             res = self.session.post(f"{self.url}/_bulk", data=bulk_data, headers={"Content-Type": "application/x-ndjson"}, timeout=self.timeout,)
         except requests.RequestException as e:
-            log.error(f"flush: network error, buffer has {count} alerts: {e}")
-            return 0
+            log.error(f"flush: network error, {count} alerts kept for the next flush: {e}")
+            self._requeue(batch)
+            return FlushResult(pending=count)
 
         if res.status_code != 200:
-            log.error(f"flush: received from _bulk {res.status_code} : {res.text}")
-            return 0
+            log.error(f"flush: _bulk returned http {res.status_code}, {count} alerts kept for the next flush: {res.text[:300]}")
+            self._requeue(batch)
+            return FlushResult(pending=count)
 
-        #check the answer we receive
+        try:
+            items = res.json().get("items", [])
+        except ValueError:
+            log.error(f"flush: unreadable _bulk response, {count} alerts kept for the next flush")
+            self._requeue(batch)
+            return FlushResult(pending=count)
+
         #_bulk returns HTTP 200 even if some documents failed. 200 means only that the "request was processed"
-        #individual errors are in the response
-        resp = res.json()
-        #if its true
-        if resp.get("errors"):
-            #count how many error we have
-            failed = [it for it in resp["items"] if it["index"].get("error")]
-            log.warning(f"{len(failed)}/{count} documents failed. First document to fail: {failed[0]['index']['error']}")
-            ok = count - len(failed)
-        else:
-            ok = count
-        return ok
+        #the result of every document is in "items", in the order of the request
+        retry: List[Tuple[Optional[str], Dict[str, Any]]] = []
+        rejected = 0
+        first_retry_error = first_rejected_error = None
+        for entry, item in zip(batch, items):
+            result = next(iter(item.values()), {}) if isinstance(item, dict) else {}
+            error = result.get("error")
+            if not error:
+                continue
+            status = int(result.get("status") or 0)
+            if status == 429 or status >= 500:
+                retry.append(entry)
+                first_retry_error = first_retry_error or error
+            else:
+                rejected += 1
+                first_rejected_error = first_rejected_error or error
+        #documents without an answer: their state is unknown, they are sent again
+        retry.extend(batch[len(items):])
+
+        if rejected:
+            log.error(f"flush: {rejected}/{count} alerts rejected by opensearch and dropped (they are only in the local alerts file). "
+                      f"first error: {first_rejected_error}")
+        if retry:
+            log.warning(f"flush: {len(retry)}/{count} alerts failed temporarily, kept for the next flush. first error: {first_retry_error}")
+            self._requeue(retry)
+
+        return FlushResult(sent=count - rejected - len(retry), rejected=rejected, pending=len(retry))
 
     def query_events(self, index_pattern: str="winlogbeat-*", query: Optional[Dict[str, Any]] = None, size: int = 500,
                      num_slices: int = 2, max_workers: Optional[int] = None, keep_alive: str = "2m",) -> Iterator[Dict[str, Any]]:

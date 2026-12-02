@@ -29,22 +29,15 @@ transformations:
       Product: file.pe.product
       Company: file.pe.company
       OriginalFileName: file.pe.original_file_name
-
-  - id: opensearch_variable_driver_image_loaded
-    type: field_name_mapping
-    rule_conditions:
-      - type: logsource
-        product: windows
-        category: driver_loaded
-    mapping:
       Signature: file.code_signature.subject_name
 
-  - id: opensearch_variable_image_loaded_sig
+  # sigma category is "driver_load" (not "driver_loaded"), otherwise this mapping never applies
+  - id: opensearch_variable_driver_load
     type: field_name_mapping
     rule_conditions:
       - type: logsource
         product: windows
-        category: image_loaded
+        category: driver_load
     mapping:
       Signature: file.code_signature.subject_name
 
@@ -81,7 +74,8 @@ transformations:
       # process fields
       Image: process.executable
       NewProcessName: process.executable
-      ProcessName: process.name
+      # rules use the full path (ProcessName|startswith: 'C:\...'), process.name holds only the file name
+      ProcessName: process.executable
       CommandLine: process.command_line
       ProcessCommandLine: process.command_line
       ParentImage: process.parent.executable
@@ -93,12 +87,12 @@ transformations:
       ProcessGuid: process.entity_id
       ParentProcessGuid: process.parent.entity_id
       CurrentDirectory: process.working_directory
-      Hashes: process.hash
+      # Hashes is not mapped: rules search the raw string (Hashes|contains: 'MD5=...'),
+      # while process.hash is an object (process.hash.md5, ...) -> winlog.event_data.Hashes
       imphash: process.pe.imphash
       Imphash: file.pe.imphash
-      Company: process.code_signature.subject_name
-      Product: process.name
-      Description: process.title
+      # Company / Product / Description are PE metadata, mapped only per category (process_creation, image_load) above.
+      # a global mapping to process.code_signature.subject_name / process.name / process.title was wrong
       OriginalFileName: process.pe.original_file_name
       IntegrityLevel: winlog.event_data.IntegrityLevel
       SourceProcessGuid: process.entity_id
@@ -154,12 +148,13 @@ transformations:
       ClientAddress: source.ip
       ClientName: source.domain
       Protocol: network.transport
+      # values are converted from 'true'/'false' to 'egress'/'ingress' below (network_direction_*)
       Initiated: network.direction
 
       # registry fields
       TargetObject: registry.path
-      Details: registry.value
-      NewName: registry.value
+      # Details (the written data) and NewName (the new key path) are not mapped:
+      # in ECS registry.value is the NAME of the value, not its data -> winlog.event_data.Details / NewName
 
       # event & winlog fields
       EventID: winlog.event_id
@@ -194,6 +189,10 @@ transformations:
       Application: process.executable
 
   # 3. prefix unmapped fields with winlog.event_data.
+  # a field is skipped if the global mapping was applied OR it already has a namespace (contains a dot,
+  # e.g. it was mapped by one of the category/service mappings above).
+  # field_name_cond_op must be "or": with the default ("and") the fields mapped by the conditional
+  # mappings were prefixed again (winlog.event_data.process.command_line)
   - id: event_data_prefix
     type: field_name_prefix
     prefix: "winlog.event_data."
@@ -204,4 +203,38 @@ transformations:
         fields:
           - "\\w+\\."
         mode: re
+    field_name_cond_op: or
     field_name_cond_not: true
+
+  # 4. sysmon Initiated is 'true'/'false', ECS network.direction is 'egress'/'ingress'
+  - id: network_direction_egress
+    type: set_value
+    value: egress
+    field_name_conditions:
+      - type: include_fields
+        fields:
+          - network.direction
+    detection_item_conditions:
+      - type: match_string
+        pattern: "(?i)^true$"
+        cond: any
+      - type: match_value
+        value: true
+        cond: any
+    detection_item_cond_op: or
+
+  - id: network_direction_ingress
+    type: set_value
+    value: ingress
+    field_name_conditions:
+      - type: include_fields
+        fields:
+          - network.direction
+    detection_item_conditions:
+      - type: match_string
+        pattern: "(?i)^false$"
+        cond: any
+      - type: match_value
+        value: false
+        cond: any
+    detection_item_cond_op: or

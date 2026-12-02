@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from modules.database.rules_db import RuleRecord
+from modules.opensearch.opensearch import FlushResult
 from modules.parser.main import run_window
 
 
@@ -18,11 +19,17 @@ class FakeOS:
         return {"aggregations": {"correlation_buckets": {
             "buckets": [{"key": ["admin", "WIN-DC01"], "doc_count": 5}]}}}
 
-    def buffer_alert(self, alert_dict):
+    def buffer_alert(self, alert_dict, batch_size=100, doc_id=None):
         self.buffered.append(alert_dict)
+        return None
 
     def flush(self):
-        return 0
+        sent, self.buffered = len(self.buffered), []
+        return FlushResult(sent=sent)
+
+    def discard_buffer(self):
+        n, self.buffered = len(self.buffered), []
+        return n
 
 
 rule = RuleRecord(

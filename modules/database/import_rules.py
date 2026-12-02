@@ -31,6 +31,7 @@ def import_rules(rules_dir: str, schema: str = "native") -> int:
     # step 1 -- atomic rules
     atomic, errors = load_rules(rules_dir)
     ref_map = {}  # alias (id / name / title / file stem) -> lucene query
+    ref_logsources = {}  # alias -> logsource of the atomic rule (maps the correlation group-by fields in ecs)
     skipped = 0
 
     for lr in atomic:
@@ -47,6 +48,7 @@ def import_rules(rules_dir: str, schema: str = "native") -> int:
         for alias in (r.id, getattr(r, "name", None), r.title, Path(lr.source_path).stem):
             if alias:
                 ref_map[str(alias).strip().lower()] = lucene
+                ref_logsources[str(alias).strip().lower()] = r.logsource
 
         records.append(RuleRecord(
             title=r.title,
@@ -74,6 +76,8 @@ def import_rules(rules_dir: str, schema: str = "native") -> int:
     for cr in corr_rules:
         ref_rules = []
         ref_queries = []
+        # the group-by fields are mapped with the logsource of the first resolved referenced rule
+        ref_logsource = None
 
         for ref_item in (cr.rules or []):
             raw_name = str(getattr(ref_item, "reference", ref_item)).strip()
@@ -85,6 +89,8 @@ def import_rules(rules_dir: str, schema: str = "native") -> int:
             matched_q = ref_map.get(raw_name.lower())
             if matched_q and matched_q not in ref_queries:
                 ref_queries.append(matched_q)
+            if ref_logsource is None:
+                ref_logsource = ref_logsources.get(raw_name.lower())
 
         # combine multiple referenced atomic queries with OR if needed
         if not ref_queries:
@@ -96,7 +102,7 @@ def import_rules(rules_dir: str, schema: str = "native") -> int:
             ref_query = " OR ".join(f"({q})" for q in ref_queries)
 
         try:
-            body = translate_correlation_rule(cr, ref_query=ref_query, timeframe="all", schema=schema)
+            body = translate_correlation_rule(cr, ref_query=ref_query, timeframe="all", schema=schema, ref_logsource=ref_logsource)
         except Exception as e:
             print(f"correlation translation error ({cr.title}): {e}")
             continue

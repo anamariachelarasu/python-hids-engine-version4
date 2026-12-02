@@ -1,9 +1,11 @@
 import copy
+import hashlib
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, List
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import orjson
 from modules.opensearch.opensearch import OpenSearchConnector
 from modules.parser.alerts import Alert
 from modules.parser.config import load_config
@@ -189,10 +191,48 @@ def execute_search(os_connector: OpenSearchConnector, events_index: str, rule: R
                 return rule, None, e
             time.sleep(0.5) #break before attempting again
 
+#fixed document _id of an alert: the same window processed again (after a failed delivery, or after a restart
+#before the checkpoint was saved) produces the same ids, so opensearch overwrites the alerts instead of duplicating them
+def alert_doc_id(alert: Alert, events_index: str, window: Tuple[str, datetime, datetime]) -> str:
+    _, start, end = window
+    identity = {
+        "events_index": events_index,
+        "alert_type": alert.alert_type,
+        "rule": alert.rule_id or alert.rule_title,
+        "source_path": alert.source_path,
+        "window": [to_iso(start), to_iso(end)],
+        "group": alert.group_key or {},
+    }
+    return hashlib.sha1(orjson.dumps(identity, option=orjson.OPT_SORT_KEYS, default=str)).hexdigest()
+
+#sends the alerts of one window to opensearch: True only if none of them is left undelivered.
+#alerts refused for good (e.g. mapping error) are counted in stats["rejected"] and do not block the window,
+#because processing the window again would not change the answer
+def deliver_alerts(os_connector: OpenSearchConnector, alerts: List[Alert], events_index: str, window: Tuple[str, datetime, datetime],
+                   stats: Dict[str, int]) -> bool:
+    for alert in alerts:
+        res = os_connector.buffer_alert(alert.to_dict(), doc_id=alert_doc_id(alert, events_index, window))
+        if res is not None:
+            stats["rejected"] += res.rejected
+
+    #the last flush also sends again what an automatic flush above had to put back
+    res = os_connector.flush()
+    stats["rejected"] += res.rejected
+    if not res.ok:
+        stats["undelivered"] = res.pending
+        #the window will be processed again and will produce these alerts again (with the same ids)
+        os_connector.discard_buffer()
+        return False
+    return True
+
 #evaluates all given rules on one time window: returns (stats, ok)
+#the window is all-or-nothing: its alerts are only collected while the rules run, and they are written to the local file
+#(and the correlation cooldowns are kept) only after all of them reached opensearch. otherwise ok=False, the caller
+#does not move the checkpoint, and the window is processed again later with nothing lost or suppressed
 def run_window(os_connector: OpenSearchConnector, events_index: str, executor: ThreadPoolExecutor, atomic_rules: List[RuleRecord], correlation_rules: List[RuleRecord],
                window: Tuple[str, datetime, datetime], out, cooldown: Dict[str, datetime]) -> Tuple[Dict[str, int], bool]:
-    stats = {"queried": 0, "failed": 0, "atomic": 0, "corr": 0, "suppressed": 0}
+    stats = {"queried": 0, "failed": 0, "atomic": 0, "corr": 0, "suppressed": 0, "rejected": 0, "undelivered": 0}
+    window_alerts: List[Alert] = []
 
     #atomic rules (the time filter is added here)
     atomic_futures = [executor.submit(execute_search, os_connector, events_index, r, query(r, window)) for r in atomic_rules]
@@ -206,23 +246,9 @@ def run_window(os_connector: OpenSearchConnector, events_index: str, executor: T
         stats["queried"] += 1
         hits = resp.get("hits", {}).get("hits", [])
 
-        '''
-        #for make_atomic_alert()
-        for hit in hits:
-            source = hit.get("_source", {})
-            alert = make_atomic_alert(rule, source)
-            stats["atomic"] += 1
-            out.write(alert.to_json())
-            os_connector.buffer_alert(alert.to_dict())
-        '''
-        #for make_atomic_alert_grouped()
         for alert in make_atomic_alerts_grouped(rule, hits):
             stats["atomic"] += 1
-            out.write(alert.to_json())
-            os_connector.buffer_alert(alert.to_dict())
-        
-    # flush atomic alerts buffer before starting correlation queries
-    os_connector.flush()
+            window_alerts.append(alert)
 
     #correlation rules
     w_end = window[2] #end
@@ -234,6 +260,10 @@ def run_window(os_connector: OpenSearchConnector, events_index: str, executor: T
 
     for k in expired_keys:
         del cooldown[k]
+
+    #cooldowns started in this window, kept only if the window is delivered
+    #(otherwise the retry of the window would suppress its own correlation alerts)
+    new_cooldowns: Dict[Tuple, datetime] = {}
 
     corr_futures = [executor.submit(execute_search, os_connector, events_index, r, query(r, correlation_windows(r, window))) for r in correlation_rules]
 
@@ -271,25 +301,27 @@ def run_window(os_connector: OpenSearchConnector, events_index: str, executor: T
             group_items.sort()
             key = (rule_identifier, tuple(group_items))    
             
-            expires = cooldown.get(key)
+            expires = new_cooldowns.get(key) or cooldown.get(key)
             if expires is not None and w_end < expires:
                 stats["suppressed"] += 1
                 continue
-            cooldown[key] = w_end + timedelta(seconds=lookback)
+            new_cooldowns[key] = w_end + timedelta(seconds=lookback)
 
-            
             stats["corr"] += 1
-            out.write(corr_alert.to_json())
-            os_connector.buffer_alert(corr_alert.to_dict())
+            window_alerts.append(corr_alert)
 
-    # flush remaining correlation alerts
-    os_connector.flush()
-
+    #no rule could be queried (opensearch unreachable?): the window is processed again later
     if stats["queried"] == 0 and stats["failed"] > 0:
-        ok = False
-    else:
-        ok = True
-    return stats, ok
+        return stats, False
+
+    #the window counts as processed only when all its alerts reached opensearch
+    if not deliver_alerts(os_connector, window_alerts, events_index, window, stats):
+        return stats, False
+
+    for alert in window_alerts:
+        out.write(alert.to_json())
+    cooldown.update(new_cooldowns)
+    return stats, True
 
 def main(output_dir: str | Path,
          events_index: str = "windows-events",
@@ -393,14 +425,19 @@ def main(output_dir: str | Path,
                     stats, ok = run_window(os_connector, events_index, executor, atomic_rules, correlation_rules, window, out, cooldowns)
 
                     if not ok:
-                        print(f"window [{to_iso(window[1])}, {to_iso(window[2])}) not processed (opensearch unreachable?), will retry")
+                        if stats["undelivered"]:
+                            reason = f"{stats['undelivered']} alerts could not be sent to opensearch"
+                        else:
+                            reason = "no rule could be queried (opensearch unreachable?)"
+                        print(f"window [{to_iso(window[1])}, {to_iso(window[2])}) not processed: {reason}, will retry")
                         break
 
-                    #the checkpoint moves only after the window was fully processed and its alerts were flushed
+                    #the checkpoint moves only after the window was fully processed and its alerts were delivered
                     cursor = cursor + step
                     save_checkpoint(cursor, checkpoint_path)
+                    rejected = f" rejected_by_opensearch={stats['rejected']}" if stats["rejected"] else ""
                     print(f"[{to_iso(window[1])} -> {to_iso(window[2])}) rules={stats['queried']} failed={stats['failed']} "
-                          f"atomic_alerts={stats['atomic']} correlated_alerts={stats['corr']} time={time.perf_counter() - t0:.2f}s")
+                          f"atomic_alerts={stats['atomic']} correlated_alerts={stats['corr']}{rejected} time={time.perf_counter() - t0:.2f}s")
             if once:
                 break
 
