@@ -232,7 +232,7 @@ class OpenSearchConnector:
             self._requeue(batch)
             return FlushResult(pending=count)
 
-        #_bulk returns HTTP 200 even if some documents failed. 200 means only that the "request was processed"
+        #_bulk returns HTTP 200 even if some documents failed. 200 means only that the request was processed
         #the result of every document is in "items", in the order of the request
         retry: List[Tuple[Optional[str], Dict[str, Any]]] = []
         rejected = 0

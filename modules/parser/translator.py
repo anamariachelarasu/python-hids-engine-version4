@@ -83,6 +83,7 @@ def logsource_clause(logsource: Optional[SigmaLogSource], schema: str = "native"
         parts.append(f"{field}:({values})")
     return " AND ".join(parts) if parts else None
 
+
 def translate_atomic_rule(rule: SigmaRule, timeframe: str = "now-15m", size: int = 500, schema: str = "native") -> Optional[Dict[str, Any]]:
     #step 1 -- generate Lucene query strings from Sigma AST
     backend = BACKEND_NATIVE if schema == "native" else BACKEND_ECS
@@ -232,6 +233,7 @@ def translate_correlation_rule(corr_rule: SigmaCorrelationRule, ref_query: Optio
         aggs_body = {
             "multi_terms": {
                 "terms": terms_list,
+                "size": 1000, #without adding the size, opensearch returns only the 10 largest groups, so a reule grouped by TargetUserName + Hostname would mmiss anything outside the top 10 in a window
                 "min_doc_count": min_count
             }
         }

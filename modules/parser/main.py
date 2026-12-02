@@ -162,6 +162,12 @@ def correlation_windows(rule: RuleRecord, window: Tuple[str, datetime, datetime]
     time_field, _, end = window
     return (time_field, end - timedelta(seconds=loopback_seconds(rule, window)), end)
 
+#atomic rules: same query, but returns up to 10000 hits and the real total
+def atomic_query(rule: RuleRecord, window: Tuple[str, datetime, datetime]) -> Dict[str, Any]:
+    body = query(rule, window)
+    body["size"] = 10000
+    body["track_total_hits"] = True
+    return body
 
 #the stored query has no time filter, so it is added here at run time
 def query(rule: RuleRecord, window: Optional[Tuple[str, datetime, datetime]] = None) -> Dict[str, Any]:
@@ -205,6 +211,19 @@ def alert_doc_id(alert: Alert, events_index: str, window: Tuple[str, datetime, d
     }
     return hashlib.sha1(orjson.dumps(identity, option=orjson.OPT_SORT_KEYS, default=str)).hexdigest()
 
+#appends one line per failed rule to a jsonl file, so the gaps in detection are visible later
+def record_failed_windows(path: str | Path, window: Tuple[str, datetime, datetime], failures: List[Dict[str, Any]]) -> None:
+    if not failures:
+        return
+    _, start, end = window
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    now = to_iso(datetime.now(timezone.utc))
+    with open(p, "ab") as file:
+        for f in failures:
+            entry = {"window_start": to_iso(start), "window_end": to_iso(end), **f, "recorded_at": now}
+            file.write(orjson.dumps(entry, option=orjson.OPT_APPEND_NEWLINE))
+    
 #sends the alerts of one window to opensearch: True only if none of them is left undelivered.
 #alerts refused for good (e.g. mapping error) are counted in stats["rejected"] and do not block the window,
 #because processing the window again would not change the answer
@@ -230,21 +249,32 @@ def deliver_alerts(os_connector: OpenSearchConnector, alerts: List[Alert], event
 #(and the correlation cooldowns are kept) only after all of them reached opensearch. otherwise ok=False, the caller
 #does not move the checkpoint, and the window is processed again later with nothing lost or suppressed
 def run_window(os_connector: OpenSearchConnector, events_index: str, executor: ThreadPoolExecutor, atomic_rules: List[RuleRecord], correlation_rules: List[RuleRecord],
-               window: Tuple[str, datetime, datetime], out, cooldown: Dict[str, datetime]) -> Tuple[Dict[str, int], bool]:
+               window: Tuple[str, datetime, datetime], out, cooldown: Dict[str, datetime], failures: Optional[List[Dict[str, Any]]] = None) -> Tuple[Dict[str, int], bool]:
     stats = {"queried": 0, "failed": 0, "atomic": 0, "corr": 0, "suppressed": 0, "rejected": 0, "undelivered": 0}
     window_alerts: List[Alert] = []
 
     #atomic rules (the time filter is added here)
-    atomic_futures = [executor.submit(execute_search, os_connector, events_index, r, query(r, window)) for r in atomic_rules]
+    atomic_futures = [executor.submit(execute_search, os_connector, events_index, r, atomic_query(r, window)) for r in atomic_rules]
 
     for f in as_completed(atomic_futures):
         rule, resp, err = f.result()
         if err is not None or resp is None:
             stats["failed"] += 1
             print(f"failed: {rule.title} | {str(err)[:150]}")
+            if failures is not None:
+                failures.append({
+                    "rule_title": rule.title,
+                    "rule_id": rule.rule_id,
+                    "rule_type": rule.rule_type,
+                    "error": str(err)[:300],
+                })
             continue
         stats["queried"] += 1
         hits = resp.get("hits", {}).get("hits", [])
+
+        total = resp.get("hits", {}).get("total", {}).get("value", len(hits))
+        if total > len(hits):
+            print(f"warning: {rule.title} matched {total} events, only {len(hits)} were grouped")
 
         for alert in make_atomic_alerts_grouped(rule, hits):
             stats["atomic"] += 1
@@ -337,6 +367,7 @@ def main(output_dir: str | Path,
          rule_limit: Optional[int] = None,
          workers: int = 10,
          db_path: Optional[str | Path] = None,
+         failed_windows_path: Optional[str | Path] = "data/failed_windows_path.jsonl"
         ):
     step = timedelta(seconds=interval)
     lag_delta = timedelta(seconds=lag)
@@ -422,6 +453,7 @@ def main(output_dir: str | Path,
                     window = (time_field, cursor, cursor + step)
                     t0 = time.perf_counter()
 
+                    failures: List[Dict[str, Any]] = []
                     stats, ok = run_window(os_connector, events_index, executor, atomic_rules, correlation_rules, window, out, cooldowns)
 
                     if not ok:
@@ -432,6 +464,8 @@ def main(output_dir: str | Path,
                         print(f"window [{to_iso(window[1])}, {to_iso(window[2])}) not processed: {reason}, will retry")
                         break
 
+                    
+                    record_failed_windows(failed_windows_path, window, failures)
                     #the checkpoint moves only after the window was fully processed and its alerts were delivered
                     cursor = cursor + step
                     save_checkpoint(cursor, checkpoint_path)
@@ -471,6 +505,7 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint", default="data/checkpoint.json", help="path to the checkpoint file")
     parser.add_argument("--time-field", default="@timestamp", help="field used for the time window")
     parser.add_argument("--once", action="store_true", help="process all pending windows once and exit")
+    parser.add_argument("--failed-windows", default="data/failed_windows.jsonl", help="file where failed (rule, window) pairs are recorded")
 
     #one time used
     parser.add_argument("--start-from", default="now", help="only used when there is no checkpoint")
@@ -491,4 +526,5 @@ if __name__ == "__main__":
          rule_limit=args.limit,
          workers=args.workers,
          db_path=args.db_path,
+         failed_windows_path=args.failed_windows
          )
