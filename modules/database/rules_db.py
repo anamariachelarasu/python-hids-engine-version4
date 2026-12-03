@@ -22,6 +22,7 @@ class RuleRecord:
     threshold_count: int = 1
     schema: str = "native"
     timespan_seconds: Optional[int] = None
+    correlation_plan: Dict[str, Any] = field(default_factory=dict)
 
     #my decision as an admin if the rule is active (= 1) or inactive (= 0)
     enabled: int = 0
@@ -49,6 +50,7 @@ class RuleRecord:
         target_source = (row["target_source"] if "target_source" in keys and row["target_source"] else "unknown")
         ref_rules = (json.loads(row["ref_rules"]) if "ref_rules" in keys and row["ref_rules"] else [])
         timespan_seconds = (row["timespan_seconds"] if "timespan_seconds" in keys else None)
+        correlation_plan = json.loads(row["correlation_plan"]) if "correlation_plan" in keys and row["correlation_plan"] else {}
         
         return cls(
             id=row["id"],
@@ -71,6 +73,7 @@ class RuleRecord:
             target_source=target_source,
             ref_rules=ref_rules,
             timespan_seconds = timespan_seconds,
+            correlation_plan=correlation_plan,
         )
 
     def to_db_params(self) -> Dict[str, Any]:
@@ -95,6 +98,7 @@ class RuleRecord:
             "target_source": self.target_source,
             "ref_rules": json.dumps(self.ref_rules, ensure_ascii=False),
             "timespan_seconds": self.timespan_seconds,
+            "correlation_plan": json.dumps(self.correlation_plan, ensure_ascii=False),
         }
 
 
@@ -140,6 +144,7 @@ class RulesDB:
                     target_source TEXT DEFAULT 'unknown',
                     ref_rules TEXT,
                     timespan_seconds INTEGER,
+                    correlation_plan TEXT,
                     UNIQUE(title, source_path, schema)
                 );
                 """
@@ -157,6 +162,7 @@ class RulesDB:
                 ("target_source", "TEXT DEFAULT 'unknown'"),
                 ("ref_rules", "TEXT"),
                 ("timespan_seconds", "INTEGER"),
+                ("correlation_plan", "TEXT"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
@@ -191,9 +197,11 @@ class RulesDB:
         if preserve_enabled:
             sql = """
                 INSERT INTO rules (rule_id, title, rule_type, level, source_path, rule_tags, query_body, lucene_query, group_fields, threshold_count, schema, enabled, 
-                                logsource_category, logsource_service, target_channels, target_event_ids, target_source, ref_rules, timespan_seconds) 
+                                logsource_category, logsource_service, target_channels, target_event_ids, target_source, ref_rules, timespan_seconds,
+                                correlation_plan)
                 VALUES (:rule_id, :title, :rule_type, :level, :source_path, :rule_tags, :query_body, :lucene_query, :group_fields, :threshold_count,
-                        :schema, :enabled, :logsource_category, :logsource_service, :target_channels, :target_event_ids, :target_source, :ref_rules, :timespan_seconds)
+                        :schema, :enabled, :logsource_category, :logsource_service, :target_channels, :target_event_ids, :target_source, :ref_rules, :timespan_seconds,
+                        :correlation_plan)
                 ON CONFLICT(title, source_path, schema) DO UPDATE SET
                     rule_id = excluded.rule_id,
                     rule_type = excluded.rule_type,
@@ -209,14 +217,17 @@ class RulesDB:
                     target_event_ids = excluded.target_event_ids,
                     target_source = excluded.target_source,
                     ref_rules = excluded.ref_rules,
-                    timespan_seconds = excluded.timespan_seconds;
+                    timespan_seconds = excluded.timespan_seconds,
+                    correlation_plan = excluded.correlation_plan;
             """
         else:
             sql = """
                 INSERT INTO rules (rule_id, title, rule_type, level, source_path, rule_tags, query_body, lucene_query, group_fields, threshold_count,
-                                   schema, enabled, logsource_category, logsource_service, target_channels, target_event_ids, target_source, ref_rules, timespan_seconds)
+                                   schema, enabled, logsource_category, logsource_service, target_channels, target_event_ids, target_source, ref_rules, timespan_seconds,
+                                   correlation_plan)
                 VALUES (:rule_id, :title, :rule_type, :level, :source_path, :rule_tags, :query_body, :lucene_query, :group_fields, :threshold_count,
-                    :schema, :enabled, :logsource_category, :logsource_service, :target_channels, :target_event_ids, :target_source, :ref_rules, :timespan_seconds)
+                    :schema, :enabled, :logsource_category, :logsource_service, :target_channels, :target_event_ids, :target_source, :ref_rules, :timespan_seconds,
+                    :correlation_plan)
                 ON CONFLICT(title, source_path, schema) DO UPDATE SET
                     rule_id = excluded.rule_id,
                     rule_type = excluded.rule_type,
@@ -233,7 +244,8 @@ class RulesDB:
                     target_event_ids = excluded.target_event_ids,
                     target_source = excluded.target_source,
                     ref_rules = excluded.ref_rules,
-                    timespan_seconds = excluded.timespan_seconds;
+                    timespan_seconds = excluded.timespan_seconds,
+                    correlation_plan = excluded.correlation_plan;
             """
 
         params = [r.to_db_params() for r in rules]

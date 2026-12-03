@@ -295,13 +295,25 @@ def run_window(os_connector: OpenSearchConnector, events_index: str, executor: T
     #(otherwise the retry of the window would suppress its own correlation alerts)
     new_cooldowns: Dict[Tuple, datetime] = {}
 
-    corr_futures = [executor.submit(execute_search, os_connector, events_index, r, query(r, correlation_windows(r, window))) for r in correlation_rules]
+    # Stage 1 stores temporal and unsupported correlation plans but does not execute them yet
+    event_count_rules = [r for r in correlation_rules if r.correlation_plan.get("type", "event_count") == "event_count" and not r.correlation_plan.get("skip_reason")]
+    
+    corr_futures = [executor.submit(execute_search, os_connector, events_index, r, query(r, correlation_windows(r, window))) for r in event_count_rules]
 
     for f in as_completed(corr_futures):
         rule, resp, err = f.result()
         if err is not None or resp is None:
             stats["failed"] += 1
             print(f"failed: {rule.title} | {str(err)[:150]}")
+            
+            if failures is not None:
+                failures.append({
+                    "rule_title": rule.title,
+                    "rule_id": rule.rule_id,
+                    "rule_type": rule.rule_type,
+                    "error": str(err)[:300],
+                })
+            
             continue
         stats["queried"] += 1
 
@@ -367,7 +379,7 @@ def main(output_dir: str | Path,
          rule_limit: Optional[int] = None,
          workers: int = 10,
          db_path: Optional[str | Path] = None,
-         failed_windows_path: Optional[str | Path] = "data/failed_windows_path.jsonl"
+         failed_windows_path: Optional[str | Path] = "data/failed_rules/failed_windows_path.jsonl"
         ):
     step = timedelta(seconds=interval)
     lag_delta = timedelta(seconds=lag)
@@ -454,7 +466,7 @@ def main(output_dir: str | Path,
                     t0 = time.perf_counter()
 
                     failures: List[Dict[str, Any]] = []
-                    stats, ok = run_window(os_connector, events_index, executor, atomic_rules, correlation_rules, window, out, cooldowns)
+                    stats, ok = run_window(os_connector, events_index, executor, atomic_rules, correlation_rules, window, out, cooldowns, failures)
 
                     if not ok:
                         if stats["undelivered"]:
@@ -505,7 +517,7 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint", default="data/checkpoint.json", help="path to the checkpoint file")
     parser.add_argument("--time-field", default="@timestamp", help="field used for the time window")
     parser.add_argument("--once", action="store_true", help="process all pending windows once and exit")
-    parser.add_argument("--failed-windows", default="data/failed_windows.jsonl", help="file where failed (rule, window) pairs are recorded")
+    parser.add_argument("--failed-windows", default="data/failed_rules/failed_windows_path.jsonl", help="file where failed (rule, window) pairs are recorded")
 
     #one time used
     parser.add_argument("--start-from", default="now", help="only used when there is no checkpoint")
