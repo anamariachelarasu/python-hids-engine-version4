@@ -1,0 +1,14 @@
+title: Many accounts failing on one host
+name: accounts_per_host
+description: Validation dataset (stage 5) - a value_count correlation. The engine does not support value_count yet, so the scheduler must skip it and print the reason once
+correlation:
+  type: value_count
+  rules:
+    - failed_logon
+  group-by:
+    - Hostname
+  timespan: 10m
+  condition:
+    gte: 3
+    field: TargetUserName
+level: medium

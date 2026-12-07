@@ -1,0 +1,17 @@
+title: Failed logon followed by privileged logon
+name: fail_then_privileged
+description: Validation dataset (stage 3) - a failed logon and a privileged logon of the same account on the same host in 10 minutes. The account is TargetUserName in 4625 and SubjectUserName in 4672, so an alias joins them
+correlation:
+  type: temporal
+  rules:
+    - failed_logon
+    - privileged_logon
+  group-by:
+    - user
+    - Hostname
+  timespan: 10m
+  aliases:
+    user:
+      failed_logon: TargetUserName
+      privileged_logon: SubjectUserName
+level: medium

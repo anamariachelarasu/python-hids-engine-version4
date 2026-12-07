@@ -1,0 +1,15 @@
+title: Account tampering on host
+name: account_tampering
+description: Validation dataset (stage 3) - at least 2 of 3 account tampering actions on the same host in 15 minutes
+correlation:
+  type: temporal
+  rules:
+    - user_created
+    - group_member_added
+    - log_cleared
+  group-by:
+    - Hostname
+  timespan: 15m
+  condition:
+    gte: 2
+level: high

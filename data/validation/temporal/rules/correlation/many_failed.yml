@@ -1,0 +1,14 @@
+title: Many failed logons
+name: many_failed
+description: Validation dataset - at least 5 failed logons for the same account on the same host in 5 minutes
+correlation:
+  type: event_count
+  rules:
+    - failed_logon
+  group-by:
+    - TargetUserName
+    - Hostname
+  timespan: 5m
+  condition:
+    gte: 5
+level: medium

@@ -1,0 +1,12 @@
+title: Brute force, privileged logon and log cleared on host
+name: host_compromise
+description: Validation dataset (stage 4, nested chain) - bf_then_privileged fired on a host and the security log of that host was cleared, in 30 minutes
+correlation:
+  type: temporal
+  rules:
+    - bf_then_privileged
+    - log_cleared
+  group-by:
+    - Hostname
+  timespan: 30m
+level: critical

@@ -1,0 +1,12 @@
+title: Security log cleared
+id: 6a1c2f3e-7b8d-4e10-9a00-00000000a005
+name: log_cleared
+description: Validation dataset - the security audit log was cleared (1102)
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 1102
+  condition: selection
+level: medium

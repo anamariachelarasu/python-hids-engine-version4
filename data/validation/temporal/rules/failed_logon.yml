@@ -1,0 +1,12 @@
+title: Failed logon
+id: 6a1c2f3e-7b8d-4e10-9a00-00000000a001
+name: failed_logon
+description: Validation dataset - an account failed to log on (4625)
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4625
+  condition: selection
+level: low

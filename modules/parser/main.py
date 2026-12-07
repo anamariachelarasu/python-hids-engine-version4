@@ -2,7 +2,7 @@ import copy
 import hashlib
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, List
+from typing import Any, Dict, Optional, Set, Tuple, List
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import orjson
@@ -11,6 +11,8 @@ from modules.parser.alerts import Alert
 from modules.parser.config import load_config
 from modules.database.rules_db import RuleRecord, RulesDB
 from modules.parser.checkpoint import load_checkpoint, save_checkpoint
+from modules.parser.correlation_plan import normalize
+from modules.parser.temporal import evaluate_temporal, lookback_seconds_of
 from datetime import datetime, timezone, timedelta
 
 #utc datetime -> iso string in ms
@@ -244,6 +246,93 @@ def deliver_alerts(os_connector: OpenSearchConnector, alerts: List[Alert], event
         return False
     return True
 
+#--------------------------------------------------------------------------------------------------------------------
+#stage 5 -- the correlation rules, by type
+#--------------------------------------------------------------------------------------------------------------------
+#every correlation rule has a correlation_plan, made at import (stage 2):
+#  type "event_count"           -> its stored query_body (one aggregation request) is executed, as before
+#  type "temporal"              -> modules/parser/temporal.py evaluates the plan (several requests, chaining)
+#  a plan with a "skip_reason"  -> it cannot be executed (a type that is not supported, such as value_count, a referenced
+#                                  rule that was not found, a cycle ...): it is skipped and the reason is printed once
+#a rule imported before stage 1 has an empty plan: it is an event_count rule (the only type that existed then)
+
+#the (rule, reason) pairs already printed. the scheduler reloads the rules at every tick, so without this the same
+#reason would be printed every minute
+REPORTED_SKIPS: Set[Tuple[str, str]] = set()
+
+
+#splits the correlation rules into the ones run as event_count, the ones run as temporal and the ones skipped.
+#example: [Many failed logons, Brute force followed by privileged logon, Many accounts failing on one host]
+#      -> ([Many failed logons], [Brute force followed by privileged logon], [Many accounts failing on one host])
+def split_correlation_rules(correlation_rules: List[RuleRecord]) -> Tuple[List[RuleRecord], List[RuleRecord], List[RuleRecord]]:
+    event_count_rules = []
+    temporal_rules = []
+    skipped_rules = []
+    for rule in correlation_rules:
+        plan = rule.correlation_plan or {}
+        plan_type = plan.get("type", "event_count")
+        if plan.get("skip_reason"):
+            skipped_rules.append(rule)
+        elif plan_type == "event_count":
+            event_count_rules.append(rule)
+        elif plan_type == "temporal":
+            temporal_rules.append(rule)
+        else:
+            #a type this engine does not know, even without a skip reason: it cannot be run either
+            skipped_rules.append(rule)
+    return event_count_rules, temporal_rules, skipped_rules
+
+
+#why a rule is skipped: the reason written at import, or the unknown type
+def skip_reason_of(rule: RuleRecord) -> str:
+    plan = rule.correlation_plan or {}
+    if plan.get("skip_reason"):
+        return str(plan["skip_reason"])
+    return "correlation type " + str(plan.get("type")) + " is not supported"
+
+
+#prints "skipped: <title> | <reason>" once per rule and reason, for as long as the program runs
+def report_skipped_rules(skipped_rules: List[RuleRecord]) -> None:
+    for rule in skipped_rules:
+        identity = rule.rule_id if rule.rule_id else rule.title
+        reason = skip_reason_of(rule)
+        if (identity, reason) in REPORTED_SKIPS:
+            continue
+        REPORTED_SKIPS.add((identity, reason))
+        print(f"skipped: {rule.title} | {reason}")
+
+
+#runs in a worker thread: one temporal rule on one window -> (rule, alerts, error).
+#like execute_search, a failed evaluation is tried once more after a short pause (a busy opensearch often answers the
+#second time). the error is returned, not raised, so one rule that fails cannot stop the others
+def execute_temporal(os_connector: OpenSearchConnector, events_index: str, rule: RuleRecord,
+                     window: Tuple[str, datetime, datetime]) -> Tuple[RuleRecord, Optional[List[Alert]], Optional[Exception]]:
+    for attempt in range(2):
+        try:
+            alerts = evaluate_temporal(os_connector, events_index, rule, window)
+            return rule, alerts, None
+        except Exception as e:
+            if attempt == 1:
+                return rule, None, e
+            time.sleep(0.5)
+
+
+#the cooldown key of a temporal alert: (rule, group), with the values of the group NORMALIZED.
+#temporal.py joins the groups of its rules without caring about upper/lower case ("Admin" = "admin") and shows the
+#values of the first rule that has the group, so the values shown can change from one window to the next while the
+#group stays the same; the key must not change with them.
+#example: rule "Failed logon followed by privileged logon", group_key {"user": "Carol", "Hostname": "WS03"}
+#      -> ("Failed logon followed by privileged logon", (("Hostname", "ws03"), ("user", "carol")))
+def temporal_cooldown_key(rule: RuleRecord, alert: Alert) -> Tuple[str, Tuple[Tuple[str, str], ...]]:
+    rule_identifier = rule.rule_id if rule.rule_id else rule.title
+    group_items = []
+    if alert.group_key:
+        for name in alert.group_key:
+            group_items.append((name, normalize(alert.group_key[name])))
+    group_items.sort()
+    return (rule_identifier, tuple(group_items))
+
+
 #evaluates all given rules on one time window: returns (stats, ok)
 #the window is all-or-nothing: its alerts are only collected while the rules run, and they are written to the local file
 #(and the correlation cooldowns are kept) only after all of them reached opensearch. otherwise ok=False, the caller
@@ -295,10 +384,17 @@ def run_window(os_connector: OpenSearchConnector, events_index: str, executor: T
     #(otherwise the retry of the window would suppress its own correlation alerts)
     new_cooldowns: Dict[Tuple, datetime] = {}
 
-    # Stage 1 stores temporal and unsupported correlation plans but does not execute them yet
-    event_count_rules = [r for r in correlation_rules if r.correlation_plan.get("type", "event_count") == "event_count" and not r.correlation_plan.get("skip_reason")]
-    
+    #stage 5: event_count rules run their stored query, temporal rules run through temporal.py, the others are skipped
+    event_count_rules, temporal_rules, skipped_rules = split_correlation_rules(correlation_rules)
+    report_skipped_rules(skipped_rules)
+
     corr_futures = [executor.submit(execute_search, os_connector, events_index, r, query(r, correlation_windows(r, window))) for r in event_count_rules]
+
+    #the temporal rules are submitted now too, so they run in the worker threads at the same time as the event_count
+    #requests (one temporal rule = several requests one after the other, see temporal.py)
+    temporal_futures = []
+    for rule in temporal_rules:
+        temporal_futures.append(executor.submit(execute_temporal, os_connector, events_index, rule, window))
 
     for f in as_completed(corr_futures):
         rule, resp, err = f.result()
@@ -351,6 +447,37 @@ def run_window(os_connector: OpenSearchConnector, events_index: str, executor: T
 
             stats["corr"] += 1
             window_alerts.append(corr_alert)
+
+    #temporal rules (stage 5): the same failure handling and the same cooldown as the event_count rules above
+    for future in as_completed(temporal_futures):
+        rule, alerts, err = future.result()
+        if err is not None or alerts is None:
+            stats["failed"] += 1
+            print(f"failed: {rule.title} | {str(err)[:150]}")
+            if failures is not None:
+                failures.append({
+                    "rule_title": rule.title,
+                    "rule_id": rule.rule_id,
+                    "rule_type": rule.rule_type,
+                    "error": str(err)[:300],
+                })
+            continue
+        stats["queried"] += 1
+
+        #L = max(timespan, scheduler window): the rule keeps firing for a group while the events that made it fire are
+        #inside [end - L, end), so the group is alerted once and then silenced for L
+        lookback = lookback_seconds_of(rule.correlation_plan, window)
+
+        for alert in alerts:
+            key = temporal_cooldown_key(rule, alert)
+            expires = new_cooldowns.get(key) or cooldown.get(key)
+            if expires is not None and w_end < expires:
+                stats["suppressed"] += 1
+                continue
+            new_cooldowns[key] = w_end + timedelta(seconds=lookback)
+
+            stats["corr"] += 1
+            window_alerts.append(alert)
 
     #no rule could be queried (opensearch unreachable?): the window is processed again later
     if stats["queried"] == 0 and stats["failed"] > 0:

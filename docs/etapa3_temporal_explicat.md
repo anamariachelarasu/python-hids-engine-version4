@@ -8,6 +8,13 @@ Documentul explică fișierul nou [`modules/parser/temporal.py`](../modules/pars
 - regulile referențiate care sunt corelații (chaining) vin în etapa 4;
 - legarea în `main.py` (`run_window`: lansare, cooldown, `failures`) vine în etapa 5. Până atunci, `main.py` nu apelează codul nou.
 
+> **Notă după etapa 4.** Documentul descrie codul așa cum era la sfârșitul etapei 3. În etapa 4:
+> - `ref_groups` și `temporal_matches` au primit un parametru nou, `step_seconds`;
+> - în locul lui `NotImplementedError`, o corelație referențiată e acum evaluată;
+> - construirea cererii a fost împărțită în funcții mici, iar cererea trimisă a rămas identică.
+>
+> Detalii în [etapa4_chaining_explicat.md](etapa4_chaining_explicat.md#3-ce-s-a-schimbat-în-codul-din-etapa-3).
+
 Toate valorile din secțiunile 2 și 3 sunt **reale**: au fost copiate din rularea codului pe exemplul din secțiunea 2, cu un OpenSearch simulat (FakeOS).
 
 Cuprins:

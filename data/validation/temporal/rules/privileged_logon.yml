@@ -1,0 +1,12 @@
+title: Special privileges assigned to new logon
+id: 6a1c2f3e-7b8d-4e10-9a00-00000000a002
+name: privileged_logon
+description: Validation dataset - special privileges assigned to a new logon (4672); the account is in SubjectUserName
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4672
+  condition: selection
+level: low

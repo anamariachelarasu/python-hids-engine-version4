@@ -1,0 +1,12 @@
+title: User account created
+id: 6a1c2f3e-7b8d-4e10-9a00-00000000a003
+name: user_created
+description: Validation dataset - a user account was created (4720)
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4720
+  condition: selection
+level: low

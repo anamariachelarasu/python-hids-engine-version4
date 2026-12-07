@@ -1,0 +1,17 @@
+title: Brute force followed by privileged logon
+name: bf_then_privileged
+description: Validation dataset - the event_count rule many_failed fired and a privileged logon of the same account on the same host happened, in 10 minutes
+correlation:
+  type: temporal
+  rules:
+    - many_failed
+    - privileged_logon
+  group-by:
+    - user
+    - Hostname
+  timespan: 10m
+  aliases:
+    user:
+      many_failed: TargetUserName
+      privileged_logon: SubjectUserName
+level: high

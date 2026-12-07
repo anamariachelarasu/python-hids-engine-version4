@@ -1,0 +1,12 @@
+title: Member added to security-enabled local group
+id: 6a1c2f3e-7b8d-4e10-9a00-00000000a004
+name: group_member_added
+description: Validation dataset - a member was added to a security-enabled local group (4732)
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4732
+  condition: selection
+level: low
