@@ -5,3 +5,4 @@ data/alerts/
 data/group_alerts.py
 .venv
 .vscode
+data/profile_report.json
