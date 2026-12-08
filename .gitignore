@@ -6,3 +6,5 @@ data/group_alerts.py
 .venv
 .vscode
 data/profile_report.json
+.pytest_cache
+data/events/apt29_evals_day1_manual_2020-05-01225525.json

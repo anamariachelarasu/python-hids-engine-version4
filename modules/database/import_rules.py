@@ -1,37 +1,17 @@
-#imports sigma rules into rules.db. every rule is translated ONCE, here: atomic rules into an opensearch query,
-#correlation rules into a query and/or an evaluation plan (see modules/parser/correlation_plan.py).
-#the scheduler (main.py) only reads rules.db and never parses yaml.
-#
-#order of the work (each step needs the results of the previous one):
-#  step 1. atomic rules -> lucene query. every name a rule can be referenced by (id, name, title, file name) is
-#          remembered, so the correlations can find their rules
-#  step 2. event_count correlations -> query_body exactly as before + a plan. they reference atomic rules only
-#  step 3. every other non-temporal type (value_count, temporal_ordered, ...) -> stored with a skip_reason
-#  step 4. temporal correlations -> a plan. they may reference atomic rules, event_count rules (step 2) and other
-#          temporal rules (compiled recursively: children before parents = topological order)
-#
-#rules that cannot be evaluated are still written, with plan["skip_reason"]: the upsert never deletes rows, so not
-#writing them would leave an older (wrong) version of the rule in the db, and the scheduler would keep running it
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import re
-
 from sigma.correlations import SigmaCorrelationRule, SigmaCorrelationType, SigmaExtendedCorrelationCondition
-
 from modules.parser.rules import load_rules
 from modules.parser.correlation_rules import load_correlation_rules
 from modules.parser.translator import translate_atomic_rule, translate_correlation_rule
-from modules.parser.correlation_plan import PLAN_VERSION, build_event_count_plan, build_temporal_plan
+from modules.parser.correlation_plan import PLAN_VERSION, build_event_count_plan, build_temporal_plan, build_value_count_plan
 from modules.parser.correlation_plan import correlation_rule_id, reference_names
 from modules.database.rules_db import RulesDB, RuleRecord
 from modules.parser.logsource_mapping import extract_target_metadata
+from modules.parser.rules import LoadedRule
 
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
-
-
-#--------------------------------------------------------------------------------------------------------------------
-#small helpers
-#--------------------------------------------------------------------------------------------------------------------
 
 #converts the sigma timespan (ex 5m) to seconds
 def timespan_to_seconds(cr: SigmaCorrelationRule) -> Optional[int]:
@@ -88,10 +68,7 @@ def correlation_source_path(cr: SigmaCorrelationRule) -> str:
         return str(path)
     return "correlation/" + cr.title
 
-
-#--------------------------------------------------------------------------------------------------------------------
-#step 1 -- atomic rules
-#--------------------------------------------------------------------------------------------------------------------
+#atomic rules
 
 #translates every atomic rule. returns 4 values:
 #  records        : the RuleRecord rows to store
@@ -147,15 +124,11 @@ def import_atomic_rules(rules_dir: str, schema: str):
 
     return records, atomic_by_name, skipped, errors
 
-
-#--------------------------------------------------------------------------------------------------------------------
 #correlation rules
-#--------------------------------------------------------------------------------------------------------------------
 
 #the row of a correlation rule. without a plan, the stored plan is only {"v", "type"} (+ skip_reason): that is enough
 #for the scheduler to know the rule exists and why it is not evaluated
-def correlation_record(cr: SigmaCorrelationRule, schema: str, body: Optional[Dict[str, Any]] = None,
-                       plan: Optional[Dict[str, Any]] = None, skip_reason: Optional[str] = None,
+def correlation_record(cr: SigmaCorrelationRule, schema: str, body: Optional[Dict[str, Any]] = None, plan: Optional[Dict[str, Any]] = None, skip_reason: Optional[str] = None,
                        refs: Optional[List[str]] = None) -> RuleRecord:
     #an extended condition (and/or/not) has no count
     if isinstance(cr.condition, SigmaExtendedCorrelationCondition):
@@ -201,16 +174,72 @@ def correlation_record(cr: SigmaCorrelationRule, schema: str, body: Optional[Dic
     )
 
 
+def import_value_count_rule(cr: SigmaCorrelationRule, schema: str, atomic_by_name: Dict[str, Any], correlation_index_by_name: Dict[str, int]) -> RuleRecord:
+    refs = reference_names(cr)
+    if isinstance(cr.condition, SigmaExtendedCorrelationCondition):
+        return correlation_record(cr, schema, skip_reason="extended correlation conditions (and/or/not) are not supported yet", refs=refs)
+
+    ref_queries = []
+    ref_logsource = None
+    unresolved = []
+    correlation_refs = []
+    seen_refs = set()
+
+    for name in refs:
+        key = name.strip().lower()
+        if not key or key in seen_refs:
+            continue
+        seen_refs.add(key)
+
+        found = atomic_by_name.get(key)
+        if found is None:
+            if key in correlation_index_by_name:
+                correlation_refs.append(name)
+            else:
+                unresolved.append(name)
+            continue
+
+        if found["query"] not in ref_queries:
+            ref_queries.append(found["query"])
+        if ref_logsource is None:
+            ref_logsource = found["logsource"]
+
+    if correlation_refs:
+        reason = "value_count references correlation rules, but only atomic references are supported: " + ", ".join(correlation_refs)
+        return correlation_record(cr, schema, skip_reason=reason, refs=refs)
+
+    if unresolved:
+        reason = "unresolved reference(s): " + ", ".join(unresolved)
+        return correlation_record(cr, schema, skip_reason=reason, refs=refs)
+
+    if not ref_queries:
+        return correlation_record(cr, schema, skip_reason="value_count has no referenced atomic rules", refs=refs)
+
+    if len(ref_queries) == 1:
+        ref_query = ref_queries[0]
+    else:
+        ref_query = " OR ".join("(" + query + ")" for query in ref_queries)
+
+    try:
+        plan = build_value_count_plan(cr, query=ref_query, schema=schema, logsource=ref_logsource, lookback=timespan_to_seconds(cr) or 0)
+    except Exception as error:
+        return correlation_record(cr, schema, skip_reason=f"value_count import error: {error}", refs=refs)
+
+    #query_body is intentionally empty: the scheduler builds the request from the plan (composite + cardinality),
+    #so nobody can run a stored body that counts documents instead of distinct values
+    record = correlation_record(cr, schema, body={}, plan=plan, refs=refs)
+    record.lucene_query = ref_query
+    return record
+
 #step 2 -- one event_count rule. it is translated exactly as before (its query_body is what the scheduler runs) and it
 #also gets a plan (used when a temporal rule depends on it).
 #correlation_index_by_name is only used to recognise a reference to another correlation
-def import_event_count_rule(cr: SigmaCorrelationRule, schema: str, atomic_by_name: Dict[str, Any],
-                            correlation_index_by_name: Dict[str, int]) -> RuleRecord:
-    ref_rules = []         # the referenced names as written in the yaml (stored in the ref_rules column)
-    ref_queries = []       # the lucene queries of the referenced atomic rules that were found
-    ref_logsource = None   # logsource of the first referenced rule found (maps the group-by fields, as before)
-    unresolved = []        # names that match no rule
-    correlation_refs = []  # names of other correlation rules
+def import_event_count_rule(cr: SigmaCorrelationRule, schema: str, atomic_by_name: Dict[str, Any], correlation_index_by_name: Dict[str, int]) -> RuleRecord:
+    ref_rules = [] # the referenced names as written in the yaml (stored in the ref_rules column)
+    ref_queries = [] # the lucene queries of the referenced atomic rules that were found
+    ref_logsource = None # logsource of the first referenced rule found (maps the group-by fields, as before)
+    unresolved = [] # names that match no rule
+    correlation_refs = [] # names of other correlation rules
 
     for name in reference_names(cr):
         if name == "":
@@ -277,11 +306,10 @@ def unsupported_rule_record(cr: SigmaCorrelationRule, schema: str) -> RuleRecord
     return correlation_record(cr, schema, skip_reason=reason, refs=reference_names(cr))
 
 
-#answers the question "which rule is meant by this name?" for the temporal rules (the shape of the answers is
-#described at the top of correlation_plan.py). it is a class only to keep together the dictionaries it needs
+#answers the question "which rule is meant by this name?" for the temporal rules
+#it is a class only to keep together the dictionaries it needs
 class ReferenceResolver:
-    def __init__(self, atomic_by_name: Dict[str, Any], corr_rules: List[SigmaCorrelationRule],
-                 correlation_index_by_name: Dict[str, int], corr_records: Dict[int, RuleRecord]):
+    def __init__(self, atomic_by_name: Dict[str, Any], corr_rules: List[SigmaCorrelationRule], correlation_index_by_name: Dict[str, int], corr_records: Dict[int, RuleRecord]):
         self.atomic_by_name = atomic_by_name
         self.corr_rules = corr_rules
         self.correlation_index_by_name = correlation_index_by_name
@@ -331,10 +359,7 @@ def import_temporal_rule(cr: SigmaCorrelationRule, schema: str, resolver: Refere
         return correlation_record(cr, schema, skip_reason="temporal import error: " + repr(error), refs=refs)
     return correlation_record(cr, schema, plan=plan, refs=refs)
 
-
-#--------------------------------------------------------------------------------------------------------------------
 #the whole import
-#--------------------------------------------------------------------------------------------------------------------
 
 def import_rules(rules_dir: str, schema: str = "native", db_path: Optional[str | Path] = None) -> int:
     if db_path:
@@ -357,13 +382,15 @@ def import_rules(rules_dir: str, schema: str = "native", db_path: Optional[str |
     #position in corr_rules -> RuleRecord of that correlation
     corr_records = {}
 
-    # steps 2 and 3 -- event_count rules and the types that are not supported yet
+    # steps 2 and 3 -- event_count/value_count rules and the types that are not supported yet
     for position in range(len(corr_rules)):
         cr = corr_rules[position]
         if cr.type == SigmaCorrelationType.TEMPORAL:
             continue
         if cr.type == SigmaCorrelationType.EVENT_COUNT:
             corr_records[position] = import_event_count_rule(cr, schema, atomic_by_name, correlation_index_by_name)
+        elif cr.type == SigmaCorrelationType.VALUE_COUNT:
+            corr_records[position] = import_value_count_rule(cr, schema, atomic_by_name, correlation_index_by_name)
         else:
             corr_records[position] = unsupported_rule_record(cr, schema)
 

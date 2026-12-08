@@ -13,6 +13,7 @@ from modules.database.rules_db import RuleRecord, RulesDB
 from modules.parser.checkpoint import load_checkpoint, save_checkpoint
 from modules.parser.correlation_plan import normalize
 from modules.parser.temporal import evaluate_temporal, lookback_seconds_of
+from modules.parser.value_count import evaluate_value_count
 from datetime import datetime, timezone, timedelta
 
 #utc datetime -> iso string in ms
@@ -160,7 +161,7 @@ def loopback_seconds(rule: RuleRecord, window: Tuple[str, datetime, datetime]) -
     return max(rule.timespan_seconds or 0, scheduler_window)
 
 #the window used for a correlation rule: [end - lookback, end)
-def correlation_windows(rule: RuleRecord, window: Tuple[str, datetime, datetime]) -> int:
+def correlation_windows(rule: RuleRecord, window: Tuple[str, datetime, datetime]) -> Tuple[str, Any]:
     time_field, _, end = window
     return (time_field, end - timedelta(seconds=loopback_seconds(rule, window)), end)
 
@@ -229,8 +230,7 @@ def record_failed_windows(path: str | Path, window: Tuple[str, datetime, datetim
 #sends the alerts of one window to opensearch: True only if none of them is left undelivered.
 #alerts refused for good (e.g. mapping error) are counted in stats["rejected"] and do not block the window,
 #because processing the window again would not change the answer
-def deliver_alerts(os_connector: OpenSearchConnector, alerts: List[Alert], events_index: str, window: Tuple[str, datetime, datetime],
-                   stats: Dict[str, int]) -> bool:
+def deliver_alerts(os_connector: OpenSearchConnector, alerts: List[Alert], events_index: str, window: Tuple[str, datetime, datetime], stats: Dict[str, int]) -> bool:
     for alert in alerts:
         res = os_connector.buffer_alert(alert.to_dict(), doc_id=alert_doc_id(alert, events_index, window))
         if res is not None:
@@ -245,16 +245,6 @@ def deliver_alerts(os_connector: OpenSearchConnector, alerts: List[Alert], event
         os_connector.discard_buffer()
         return False
     return True
-
-#--------------------------------------------------------------------------------------------------------------------
-#stage 5 -- the correlation rules, by type
-#--------------------------------------------------------------------------------------------------------------------
-#every correlation rule has a correlation_plan, made at import (stage 2):
-#  type "event_count"           -> its stored query_body (one aggregation request) is executed, as before
-#  type "temporal"              -> modules/parser/temporal.py evaluates the plan (several requests, chaining)
-#  a plan with a "skip_reason"  -> it cannot be executed (a type that is not supported, such as value_count, a referenced
-#                                  rule that was not found, a cycle ...): it is skipped and the reason is printed once
-#a rule imported before stage 1 has an empty plan: it is an event_count rule (the only type that existed then)
 
 #the (rule, reason) pairs already printed. the scheduler reloads the rules at every tick, so without this the same
 #reason would be printed every minute
@@ -275,7 +265,7 @@ def split_correlation_rules(correlation_rules: List[RuleRecord]) -> Tuple[List[R
             skipped_rules.append(rule)
         elif plan_type == "event_count":
             event_count_rules.append(rule)
-        elif plan_type == "temporal":
+        elif plan_type in ("temporal", "value_count"):
             temporal_rules.append(rule)
         else:
             #a type this engine does not know, even without a skip reason: it cannot be run either
@@ -301,15 +291,22 @@ def report_skipped_rules(skipped_rules: List[RuleRecord]) -> None:
         REPORTED_SKIPS.add((identity, reason))
         print(f"skipped: {rule.title} | {reason}")
 
+#one evaluator per plan type; both return a list of Alert for one scheduler window
+def evaluate_plan_rule(os_connector: OpenSearchConnector, events_index: str, rule: RuleRecord, window: Tuple[str, datetime, datetime]) -> List[Alert]:
+    plan_type = (rule.correlation_plan or {}).get("type")
+    if plan_type == "temporal":
+        return evaluate_temporal(os_connector, events_index, rule, window)
+    if plan_type == "value_count":
+        return evaluate_value_count(os_connector, events_index, rule, window)
+    raise ValueError(f"{rule.title}: plan type {plan_type} cannot be evaluated")
 
 #runs in a worker thread: one temporal rule on one window -> (rule, alerts, error).
-#like execute_search, a failed evaluation is tried once more after a short pause (a busy opensearch often answers the
-#second time). the error is returned, not raised, so one rule that fails cannot stop the others
-def execute_temporal(os_connector: OpenSearchConnector, events_index: str, rule: RuleRecord,
-                     window: Tuple[str, datetime, datetime]) -> Tuple[RuleRecord, Optional[List[Alert]], Optional[Exception]]:
+#like execute_search, a failed evaluation is tried once more after a short pause 
+#the error is returned, not raised, so one rule that fails cannot stop the others
+def execute_temporal(os_connector: OpenSearchConnector, events_index: str, rule: RuleRecord, window: Tuple[str, datetime, datetime]) -> Tuple[RuleRecord, Optional[List[Alert]], Optional[Exception]]:
     for attempt in range(2):
         try:
-            alerts = evaluate_temporal(os_connector, events_index, rule, window)
+            alerts = evaluate_plan_rule(os_connector, events_index, rule, window)
             return rule, alerts, None
         except Exception as e:
             if attempt == 1:
@@ -639,8 +636,8 @@ if __name__ == "__main__":
     parser.add_argument("--schema", choices=["native", "ecs"], default="native")
     parser.add_argument("--workers", type=int, default=4, help="number of parallel query workers (default: 4)")
     parser.add_argument("--db-path", default=None, help="path to sqlite rules database (default: data/rules.db)")
-    parser.add_argument("--interval", type=int, default=60, help="window size and schedule period in seconds")
-    parser.add_argument("--lag", type=int, default=5, help="safety delay in seconds: window end at (now-lag)")
+    parser.add_argument("--interval", type=int, default=120, help="window size and schedule period in seconds")
+    parser.add_argument("--lag", type=int, default=30, help="safety delay in seconds: window end at (now-lag)")
     parser.add_argument("--checkpoint", default="data/checkpoint.json", help="path to the checkpoint file")
     parser.add_argument("--time-field", default="@timestamp", help="field used for the time window")
     parser.add_argument("--once", action="store_true", help="process all pending windows once and exit")

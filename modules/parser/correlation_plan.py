@@ -1,43 +1,3 @@
-#builds the execution plans of sigma correlation rules
-#
-#theory
-#------
-#an atomic sigma rule describes ONE event ("a 4625 failed logon"). a correlation rule describes a relation between
-#the matches of other rules, counted per group (group-by) inside a time window (timespan):
-#  event_count      : the referenced rules matched at least N times for the same group  (5 failed logons, one user)
-#  value_count      : the matches contain at least N distinct values of a field         (one user, 10 different hosts)
-#  temporal         : at least N DIFFERENT referenced rules matched for the same group  (failed logons AND a success)
-#  temporal_ordered : like temporal, but the rules must match in the listed order
-#
-#a plan is the "compiled" form of a correlation: it is computed once, at import, and stored as json in rules.db
-#(column correlation_plan). it holds everything the scheduler needs, so nothing has to be looked up at run time:
-#  - the lucene query of every referenced atomic rule
-#  - the group-by fields already translated to field names of the events index (separately for every referenced rule)
-#  - the condition (op + count) and the timespan
-#  - for a referenced correlation (chaining): the plan of that correlation, embedded (nested) in the parent plan
-#because a plan is self-contained, a parent can be evaluated even when its child rule is disabled (enabled = 0):
-#the child is then only a dependency and produces no alerts of its own.
-#
-#example: "bf_then_success" = (5 failed logons in 5m) + (1 successful logon), same user and host, within 10m
-#  {"v": 1, "type": "temporal", "rule_id": "bf_then_success", "group_by": ["user", "Hostname"], "lookback": 600,
-#   "condition": {"op": "gte", "count": 2}, "generate": false,
-#   "refs": [
-#     {"kind": "correlation", "rule_id": "many_failed", "project": [0, 1], "plan": {...event_count plan...}},
-#     {"kind": "atomic", "rule_id": "success_logon", "query": "EventID:4624 AND ...",
-#      "fields": ["SubjectUserName.keyword", "Hostname.keyword"], "source_fields": ["SubjectUserName", "Hostname"]}]}
-#
-#how the other code uses this file
-#---------------------------------
-#import_rules.py calls build_event_count_plan() and build_temporal_plan(). when a rule cannot be turned into a plan,
-#these functions "raise" a ValueError with a message: the function stops there, and import_rules.py catches the error
-#and stores the message as plan["skip_reason"] (the rule is kept in the db but never evaluated).
-#
-#build_temporal_plan() needs to find the rules a correlation refers to by name. it receives a "resolver" object for
-#that (class ReferenceResolver in import_rules.py). resolver.lookup(name) returns None when the name is unknown,
-#otherwise a dictionary that describes the rule:
-#  {"kind": "atomic", "rule_id": ..., "query": ..., "logsource": ...}
-#  {"kind": "correlation", "rule_id": ..., "sigma_rule": ..., "plan": ... (event_count only),
-#   "skip_reason": ... (only when that rule was skipped)}
 from typing import Any, Dict, List
 
 from sigma.correlations import SigmaCorrelationRule, SigmaCorrelationType, SigmaExtendedCorrelationCondition
@@ -50,15 +10,7 @@ PLAN_VERSION = 1
 #maximum nesting of correlations (parent -> child -> grandchild -> ...). every level adds queries per window
 MAX_CORRELATION_DEPTH = 4
 
-#why most fields get ".keyword" (opensearch dynamic mapping, used when events are ingested without a template):
-#  a json string becomes a "text" field: it is analyzed (split into lowercase words) for full text search and has no
-#  doc values (the per-document column store that aggregations read), so it cannot be aggregated. opensearch adds a
-#  "<field>.keyword" subfield with the exact, unanalyzed value (doc values, aggregatable, up to 256 characters).
-#  a json number becomes a "long" field: aggregatable as it is, and it has NO ".keyword" subfield.
-#in the windows-events index only EventID is numeric (checked with GET windows-events/_mapping); ProcessId and the
-#other ids are strings there and do need ".keyword". the exact solution is to read the index mapping at run time
 NUMERIC_FIELDS = ["eventid"]
-
 
 class CorrelationCycleError(ValueError):
     #a special kind of ValueError, raised only for a cycle (A -> B -> A).
@@ -73,7 +25,6 @@ def normalize(value: Any) -> str:
 
 
 #the id under which a correlation rule is stored: its sigma id, or its title when it has no id
-#(the same value as the rule_id column of rules.db)
 def correlation_rule_id(rule: SigmaCorrelationRule) -> str:
     if rule.id:
         return str(rule.id)
@@ -117,10 +68,7 @@ def condition_is_met(op: str, matched: int, count: int) -> bool:
 def rule_key(found: Dict[str, Any]) -> str:
     return found["kind"] + ":" + normalize(found["rule_id"])
 
-
-#--------------------------------------------------------------------------------------------------------------------
 #group-by fields
-#--------------------------------------------------------------------------------------------------------------------
 
 #name of a field as used in an aggregation (see NUMERIC_FIELDS)
 def aggregation_field(field_name: str) -> str:
@@ -201,10 +149,7 @@ def projection_to_parent(parent_fields: List[str], child_group_by: List[str], ch
         projection.append(position)
     return projection
 
-
-#--------------------------------------------------------------------------------------------------------------------
 #condition
-#--------------------------------------------------------------------------------------------------------------------
 
 #condition of a correlation as {"op": ..., "count": ...}. a temporal rule written without a condition already gets
 #"gte <number of rules>" from pysigma while parsing (= all referenced rules must match)
@@ -226,10 +171,7 @@ def check_condition_can_be_met(cond: Dict[str, Any], number_of_refs: int) -> Non
             return
     raise ValueError(f"condition {cond['op']} {cond['count']} can never be met with {number_of_refs} distinct referenced rules")
 
-
-#--------------------------------------------------------------------------------------------------------------------
 #plans
-#--------------------------------------------------------------------------------------------------------------------
 
 #the part of a temporal plan that describes one referenced ATOMIC rule
 def atomic_reference(found: Dict[str, Any], source_fields: List[str], schema: str) -> Dict[str, Any]:
@@ -246,10 +188,8 @@ def atomic_reference(found: Dict[str, Any], source_fields: List[str], schema: st
 
 #the part of a temporal plan that describes one referenced CORRELATION rule (chaining).
 #child_stack = the rules being compiled at this moment, including the parent (used to detect cycles)
-def correlation_reference(found: Dict[str, Any], child_name: str, source_fields: List[str], resolver: Any,
-                          schema: str, depth: int, child_stack: List[str]) -> Dict[str, Any]:
+def correlation_reference(found: Dict[str, Any], child_name: str, source_fields: List[str], resolver: Any, schema: str, depth: int, child_stack: List[str]) -> Dict[str, Any]:
     child_rule = found["sigma_rule"]
-
     if child_rule.type == SigmaCorrelationType.TEMPORAL:
         #a temporal child is compiled now (recursion: build_temporal_plan calls itself, one level deeper)
         try:
@@ -285,8 +225,7 @@ def correlation_reference(found: Dict[str, Any], child_name: str, source_fields:
 #built for it before. compiling children before parents is exactly the topological order of the dependency graph.
 #
 #cycles: "stack" is the list of the rules being compiled at this moment, from the outermost parent down to this rule.
-#meeting a rule that is already in that list means the references came back to it (A -> B -> A): the plan would be
-#infinite, so the rule is refused.
+#meeting a rule that is already in that list means the references came back to it (A -> B -> A): the plan would be infinite, so the rule is refused.
 def build_temporal_plan(rule: SigmaCorrelationRule, resolver: Any, schema: str, depth: int = 1, stack: List[str] = None) -> Dict[str, Any]:
     if stack is None:
         stack = []
@@ -398,4 +337,37 @@ def build_event_count_plan(rule: SigmaCorrelationRule, query_body: Dict[str, Any
         "query": query,
         "lookback": int(lookback),
         "condition": condition_of(rule),
+    }
+
+
+#plan of a value_count correlation. Unlike event_count, it counts distinct values of the field declared in
+#condition.field. `fields` and `count_field` are mapped OpenSearch aggregation field names for the referenced
+#rules' logsource.
+def build_value_count_plan(rule: SigmaCorrelationRule, query: str, schema: str, logsource: Any, lookback: int) -> Dict[str, Any]:
+    #condition_of raises for an extended condition (and/or/not)
+    cond = condition_of(rule)
+    if cond["op"] not in ("gte", "gt"):
+        raise ValueError(f"value_count condition operator {cond['op']!r} is not supported (expected gte or gt)")
+
+    count_field = getattr(rule.condition, "fieldref", None)
+    if not isinstance(count_field, str) or not count_field.strip():
+        raise ValueError("value_count condition.field is required and must name one field")
+
+    if not query:
+        raise ValueError("value_count has no query: none of its referenced rules was resolved")
+
+    group_by = [str(field) for field in (rule.group_by or [])]
+    fields = mapped_group_fields(group_by, schema, logsource)
+    mapped_count_field = mapped_group_fields([count_field.strip()], schema, logsource)[0]
+
+    return {
+        "v": PLAN_VERSION,
+        "type": "value_count",
+        "rule_id": correlation_rule_id(rule),
+        "group_by": group_by,
+        "fields": fields,            #[] = no group-by: one single group
+        "count_field": mapped_count_field,
+        "query": query,
+        "lookback": int(lookback),
+        "condition": cond,
     }

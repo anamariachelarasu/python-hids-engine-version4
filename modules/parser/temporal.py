@@ -1,69 +1,3 @@
-#evaluates temporal correlation rules at run time, from the plan stored in rules.db (see correlation_plan.py)
-#stage 3: the referenced rules are atomic rules.
-#stage 4: a referenced rule can also be another correlation (chaining), evaluated on the ticks of the scheduler.
-#
-#theory
-#------
-#a temporal correlation fires for a group (e.g. user "admin" on host "DC01") when at least N DIFFERENT referenced
-#rules matched events of that group inside the lookback window. it counts rules, not events: 10 successful logons of
-#one user count as ONE matched rule.
-#
-#lookback window
-#  the scheduler runs every "interval" seconds on the window [start, end). a correlation looks further back, over
-#  [end - L, end), where L = max(timespan of the rule, length of the scheduler window). this is the same rule as for
-#  the event_count rules (main.loopback_seconds). the lookback windows of consecutive ticks overlap, so the same group
-#  can match on several ticks in a row; the cooldown of main.run_window silences the repeats (stage 5).
-#
-#sub-queries and join
-#  opensearch cannot join the results of different queries, so the work is split in three:
-#  1. one query per referenced rule: "which groups have events of this rule in [end - L, end)?"
-#     the query is the lucene query of the rule + the time range; an aggregation groups the events by the fields of
-#     THAT rule (translated at import, aliases included: TargetUserName for one rule, SubjectUserName for another,
-#     both meaning "user")
-#  2. the join, in python: the groups of all the rules are put together by their key (the values of the group-by
-#     fields), and for every key the distinct rules that matched are counted
-#  3. the condition of the plan (e.g. gte 2) decides which keys produce an alert
-#
-#composite aggregation
-#  "terms" / "multi_terms" (used by event_count) return only the top N groups. for a join EVERY group is needed, so a
-#  composite aggregation is used: it returns all the groups, one page at a time. every answer has an "after_key"
-#  (the key of the last group of the page); the next request sends it back as "after" and gets the next page.
-#  an empty page (or an answer without after_key) means there are no more groups.
-#
-#key normalization
-#  the same user can be written "Admin" in one event and "admin" in another ("DC01" / "dc01"). windows names are not
-#  case-sensitive, so the join compares the values in lowercase and without spaces around them. the alert shows the
-#  values as they were written in the events (taken from the first referenced rule that has the group).
-#
-#chaining (stage 4)
-#  a referenced correlation (e.g. "many_failed" = at least 5 failed logons in 5 minutes) does not "have events": it
-#  FIRES at a tick of the scheduler. the event_count "many_failed" fires at the tick e for a group when that group has
-#  at least 5 events in ITS OWN window [e - L_child, e).
-#  for the parent, evaluated at the tick E, the referenced correlation counts as matched when it fired at one of the
-#  ticks E, E - step, E - 2*step, ... that are inside (E - L_parent, E]. these are exactly the alerts the child rule
-#  would have given on its own on those ticks, so the parent sees the same thing whether the child is enabled or not.
-#
-#ticks and histogram (stage 4)
-#  evaluating the child separately at every tick would cost one query per tick (10 ticks for 10 minutes, and many
-#  more for a chain of several levels). instead, ONE query per rule returns a histogram: the number of events of every
-#  group in every time bucket of g seconds. the window of any tick is then a sum of whole buckets, done in python.
-#  g = gcd(step, L) (greatest common divisor): the longest bucket that divides both the distance between two ticks and
-#  the length of the window, so that no window starts or ends in the middle of a bucket.
-#  example: step 60 s, L 300 s -> g = 60 s; step 60 s, L 90 s -> g = 30 s.
-#  the buckets must start at E, E - g, E - 2g, ...: opensearch starts them at multiples of g counted from
-#  1970-01-01, and "offset" (E mod g) moves them to the right place.
-#
-#nested chains (stage 4)
-#  a referenced temporal correlation is evaluated on its ticks in the same way: its atomic rules through a histogram,
-#  its own referenced correlations recursively (one level deeper). the plans of the children are embedded in the plan
-#  of the parent (stage 2), so nothing is read from rules.db: a disabled child is still evaluated as a dependency.
-#  the child groups by its own fields; plan["refs"][i]["project"] tells which positions of the child key form the
-#  parent key: child key ("admin", "dc01") with project [1] -> parent key ("dc01",).
-#
-#errors
-#  a failed sub-query (opensearch error, too many groups) raises an exception: the rule is NOT evaluated for this
-#  window, because a join with a missing part could raise false alerts or miss real ones. the caller (main.run_window,
-#  stage 5) records the error in "failures", like for any other rule.
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -83,10 +17,7 @@ MAX_COMPOSITE_PAGES = 100
 #the moment from which opensearch counts dates (milliseconds since 1970-01-01 00:00 UTC)
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
-
-#--------------------------------------------------------------------------------------------------------------------
 #time
-#--------------------------------------------------------------------------------------------------------------------
 
 #utc datetime -> iso string in ms, e.g. "2026-01-01T10:00:00.000Z"
 #(the same format as main.to_iso; main.py imports this module, so this module cannot import main.py)
@@ -166,10 +97,7 @@ def add_to_summary(summary: Dict[str, Any], count: int, first_seen: Optional[dat
     summary["first_seen"] = earlier(summary["first_seen"], first_seen)
     summary["last_seen"] = later(summary["last_seen"], last_seen)
 
-
-#--------------------------------------------------------------------------------------------------------------------
-#ticks (stage 4)
-#--------------------------------------------------------------------------------------------------------------------
+#ticks
 
 #how many ticks of the scheduler are inside (end - span, end]: the ticks end, end - step, end - 2*step, ...
 #example: span 600 s, step 60 s -> 10 ticks (end, end - 60 s, ..., end - 540 s); end - 600 s is outside
@@ -201,10 +129,7 @@ def ticks_ending_at(end: datetime, count: int, step_seconds: int) -> List[dateti
 def histogram_granularity(step_seconds: int, lookback_seconds: int) -> int:
     return math.gcd(step_seconds, lookback_seconds)
 
-
-#--------------------------------------------------------------------------------------------------------------------
 #requests to opensearch
-#--------------------------------------------------------------------------------------------------------------------
 
 #the events of a rule inside [start, end) (the same query_string options as the stored rules)
 def events_filters(query: str, time_field: str, start: datetime, end: datetime) -> List[Dict[str, Any]]:
@@ -282,10 +207,7 @@ def histogram_query(query: str, fields: List[str], time_field: str, start: datet
         "aggs": {"groups": {"composite": composite, "aggs": time_aggregations(time_field)}},
     }
 
-
-#--------------------------------------------------------------------------------------------------------------------
-#step 1 (stage 3) -- one referenced atomic rule: which groups have events of it in the window
-#--------------------------------------------------------------------------------------------------------------------
+#step 1 - one referenced atomic rule: which groups have events of it in the window
 
 #the values of a group, normalized for the join: ["Admin ", "DC01"] -> ("admin", "dc01")
 #(a tuple, not a list, because it is used as a dictionary key: a key must not change, and a list can change)
@@ -298,8 +220,7 @@ def normalized_key(values: List[Any]) -> Tuple[str, ...]:
 
 #adds the events of one bucket (one group of an aggregation answer) to the groups found so far for a rule.
 #two buckets can have the same normalized key ("admin" and "ADMIN"): they are merged into one group
-def add_bucket(groups: Dict[Tuple[str, ...], Dict[str, Any]], values: List[Any], doc_count: int,
-               first_seen: Optional[datetime], last_seen: Optional[datetime]) -> None:
+def add_bucket(groups: Dict[Tuple[str, ...], Dict[str, Any]], values: List[Any], doc_count: int, first_seen: Optional[datetime], last_seen: Optional[datetime]) -> None:
     key = normalized_key(values)
     if key not in groups:
         groups[key] = {"values": values, "count": 0, "first_seen": None, "last_seen": None}
@@ -310,8 +231,7 @@ def add_bucket(groups: Dict[Tuple[str, ...], Dict[str, Any]], values: List[Any],
 #  {normalized key: {"values": [values as written in the events], "count": events,
 #                    "first_seen": datetime, "last_seen": datetime}}
 #example: {("admin", "dc01"): {"values": ["admin", "DC01"], "count": 3, "first_seen": 10:01, "last_seen": 10:03}}
-def atomic_ref_groups(os_connector: Any, events_index: str, ref: Dict[str, Any],
-                      eval_window: Tuple[str, datetime, datetime]) -> Dict[Tuple[str, ...], Dict[str, Any]]:
+def atomic_ref_groups(os_connector: Any, events_index: str, ref: Dict[str, Any], eval_window: Tuple[str, datetime, datetime]) -> Dict[Tuple[str, ...], Dict[str, Any]]:
     groups = {}
     fields = ref["fields"]
 
@@ -321,8 +241,7 @@ def atomic_ref_groups(os_connector: Any, events_index: str, ref: Dict[str, Any],
         total = response.get("hits", {}).get("total", {}).get("value", 0)
         if total > 0:
             aggregations = response.get("aggregations", {})
-            add_bucket(groups, [], int(total),
-                       time_value(aggregations.get("first_seen")), time_value(aggregations.get("last_seen")))
+            add_bucket(groups, [], int(total), time_value(aggregations.get("first_seen")), time_value(aggregations.get("last_seen")))
         return groups
 
     #group-by: the composite aggregation, page after page
@@ -347,19 +266,6 @@ def atomic_ref_groups(os_connector: Any, events_index: str, ref: Dict[str, Any],
 
     raise RuntimeError(f"referenced rule {ref['rule_id']}: more than {COMPOSITE_PAGE_SIZE * MAX_COMPOSITE_PAGES} "
                        f"groups in the window, the group-by is too wide")
-
-
-#--------------------------------------------------------------------------------------------------------------------
-#chaining (stage 4) -- the activity of a rule over several ticks
-#
-#activity = {normalized key: {"values": [values as written in the events],
-#                             "ticks": {tick (datetime): {"count": n, "first_seen": datetime, "last_seen": datetime}}}}
-#"ticks" holds only the ticks at which the rule is active for the key:
-#  an atomic rule  : its window before the tick has at least one event of the group
-#  a correlation   : it fired at that tick for the group
-#example: {("admin", "dc01"): {"values": ["admin", "DC01"],
-#                             "ticks": {10:05: {"count": 5, ...}, 10:06: {"count": 5, ...}}}}
-#--------------------------------------------------------------------------------------------------------------------
 
 #every (group, time bucket) with events of a query in [start, end):
 #  {normalized key: {"values": [...], "buckets": {bucket start (datetime): {"count", "first_seen", "last_seen"}}}}
@@ -600,8 +506,7 @@ def correlation_ref_groups(os_connector: Any, events_index: str, ref: Dict[str, 
 
 
 #the groups of one referenced rule, whatever its kind
-def ref_groups(os_connector: Any, events_index: str, ref: Dict[str, Any],
-               eval_window: Tuple[str, datetime, datetime], step_seconds: int) -> Dict[Tuple[str, ...], Dict[str, Any]]:
+def ref_groups(os_connector: Any, events_index: str, ref: Dict[str, Any], eval_window: Tuple[str, datetime, datetime], step_seconds: int) -> Dict[Tuple[str, ...], Dict[str, Any]]:
     if ref["kind"] == "atomic":
         return atomic_ref_groups(os_connector, events_index, ref, eval_window)
     return correlation_ref_groups(os_connector, events_index, ref, eval_window, step_seconds)
@@ -639,8 +544,7 @@ def join_ref_groups(plan: Dict[str, Any], all_ref_groups: List[Dict[Tuple[str, .
 #matched rules meets the condition. a key appears at most once in the groups of a rule, so
 #len(matches) = the number of DISTINCT rules that matched for that key.
 #step_seconds = length of the scheduler window (the distance between two ticks), needed by referenced correlations
-def temporal_matches(os_connector: Any, events_index: str, plan: Dict[str, Any],
-                     eval_window: Tuple[str, datetime, datetime], step_seconds: int) -> Dict[Tuple[str, ...], Dict[str, Any]]:
+def temporal_matches(os_connector: Any, events_index: str, plan: Dict[str, Any], eval_window: Tuple[str, datetime, datetime], step_seconds: int) -> Dict[Tuple[str, ...], Dict[str, Any]]:
     #step 1: one sub-query per referenced rule
     all_ref_groups = []
     for ref in plan["refs"]:
@@ -732,8 +636,7 @@ def temporal_alert(rule: RuleRecord, plan: Dict[str, Any], group: Dict[str, Any]
 
 #evaluates one temporal rule on one scheduler window and returns its alerts (one per group that fired).
 #raises an exception when the rule cannot be evaluated (opensearch error, too many groups, plan not executable)
-def evaluate_temporal(os_connector: Any, events_index: str, rule: RuleRecord,
-                      window: Tuple[str, datetime, datetime]) -> List[Alert]:
+def evaluate_temporal(os_connector: Any, events_index: str, rule: RuleRecord, window: Tuple[str, datetime, datetime]) -> List[Alert]:
     plan = rule.correlation_plan
     if plan.get("type") != "temporal":
         raise ValueError(f"{rule.title}: not a temporal plan")
