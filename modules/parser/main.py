@@ -423,8 +423,13 @@ def run_window(os_connector: OpenSearchConnector, events_index: str, executor: T
 
         lookback = loopback_seconds(rule, window)
 
+        #the alert must show the window the events were counted in: [end - lookback, end), the same as the query
+        #(correlation_windows), not the scheduler window. example: timespan 5m, interval 2m, end 02:57:26
+        #   -> 02:52:26 -> 02:57:26 (5 minutes), not 02:55:26 -> 02:57:26 (2 minutes)
+        _, counted_start, counted_end = correlation_windows(rule, window)
+
         for b in buckets:
-            corr_alert = make_correlation_alert(rule, b, time_window_start=window[1], time_window_end=window[2])
+            corr_alert = make_correlation_alert(rule, b, time_window_start=counted_start, time_window_end=counted_end)
 
             #the same group stays above the threshold on the next ticks (the lookback windows overlap)
             #so it is alerted once and then silenced until its events leave the lookback window

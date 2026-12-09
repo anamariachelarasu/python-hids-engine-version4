@@ -25,7 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from modules.parser import main as engine
 from modules.parser import temporal
-from modules.parser import validate_temporal as validation
+from random_files import validate_temporal as validation
 
 #(name, file, text of the file, text that replaces it). each text must appear exactly once in its file
 MUTATIONS = [
