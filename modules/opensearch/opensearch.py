@@ -1,4 +1,5 @@
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Iterator, Tuple
 from modules.parser.events import read_events
@@ -46,6 +47,53 @@ HIDS_ALERTS_MAPPING = {
         "number_of_replicas": 0
     }
 }
+
+#"ignore_above": 256 is kept from the default mapping: a longer value (a long CommandLine) is not stored in the
+#keyword fields, it stays searchable only as text. the same limit on both keyword fields keeps them comparable.
+EVENTS_NORMALIZER = "lowercase_normalizer"
+EVENTS_LOWER_SUBFIELD = "lower"
+
+#opensearch refuses a mapping with more than index.mapping.total_fields.limit fields (default 1000), and every
+#subfield counts. with ".lower", one string field of an event is 3 fields (text, keyword, lower): the 369 string
+#fields of the APT29 events alone are 1107 fields. Windows events have many different EventData names, so the log
+#index templates of the Beats (Winlogbeat) use 10000; the same value is used here
+EVENTS_TOTAL_FIELDS_LIMIT = 10000
+
+EVENTS_TEMPLATE_BODY = {
+    "settings": {
+        "mapping": {"total_fields": {"limit": EVENTS_TOTAL_FIELDS_LIMIT}},
+        "analysis": {
+            "normalizer": {
+                EVENTS_NORMALIZER: {
+                    "type": "custom",
+                    "filter": ["lowercase"],
+                }
+            }
+        }
+    },
+    "mappings": {
+        "dynamic_templates": [
+            {
+                "strings_with_lowercase_keyword": {
+                    "match_mapping_type": "string",
+                    "mapping": {
+                        "type": "text",
+                        "fields": {
+                            "keyword": {"type": "keyword", "ignore_above": 256},
+                            EVENTS_LOWER_SUBFIELD: {"type": "keyword", "ignore_above": 256, "normalizer": EVENTS_NORMALIZER},
+                        },
+                    },
+                }
+            }
+        ]
+    },
+}
+
+
+#name of the template that belongs to one events index. example: "windows-events" -> "hids-events-windows-events"
+def events_template_name(events_index: str) -> str:
+    return "hids-events-" + events_index
+
 
 #result of one flush
 @dataclass
@@ -158,6 +206,166 @@ class OpenSearchConnector:
         except requests.RequestException as e:
             log.warning(f"init_index failed: {e}")
             return False
+
+    #creates (or updates) the index template of an events index: PUT _index_template/hids-events-<events_index>
+    #it must exist BEFORE the index is created, before the first ingest_file into it, because a template is applied only when an index is created. sending it again is harmless because PUT replaces the template with the same content.
+    #returns true when opensearch accepted the template
+    def init_events_template(self, events_index: str) -> bool:
+        body = {
+            "index_patterns": [events_index],
+            #a composable template with a higher priority wins over another one matching the same name
+            "priority": 100,
+            "template": EVENTS_TEMPLATE_BODY,
+        }
+        url = f"{self.url}/_index_template/{events_template_name(events_index)}"
+        try:
+            res = self.session.put(url, data=orjson.dumps(body), timeout=self.timeout)
+            if res.status_code in (200, 201):
+                return True
+            log.warning(f"init_events_template: PUT {url} returned http {res.status_code}: {res.text[:300]}")
+            return False
+        except requests.RequestException as e:
+            log.warning(f"init_events_template failed: {e}")
+            return False
+
+    #true when the index exists and its mapping already has the lowercase subfield (created with the template).
+    #an index created before the template has only ".keyword": its events must be migrated
+    def events_index_has_lower_fields(self, events_index: str) -> Optional[bool]:
+        try:
+            res = self.session.get(f"{self.url}/{events_index}/_mapping", timeout=self.timeout)
+            if res.status_code == 404:
+                return None#the index does not exist yet, the template will be applied when it is created
+            res.raise_for_status()
+            mappings = res.json()[events_index]["mappings"]
+            for template in mappings.get("dynamic_templates", []):
+                if "strings_with_lowercase_keyword" in template:
+                    return True
+            return False
+        except (requests.RequestException, KeyError, ValueError) as e:
+            log.warning(f"events_index_has_lower_fields failed: {e}")
+            return None
+
+    #----------------------------------------------------------------------------------------------------------------
+    #migration of an events index created BEFORE its template (case-insensitive grouping, step 4)
+    #----------------------------------------------------------------------------------------------------------------
+    #a template is applied only when an index is created, so an index that already exists has no ".lower" fields.
+    #the migration adds them IN PLACE, without deleting or copying the events:
+    #  1. the normalizer is added to the index settings. analysis settings can be changed only while the index is
+    #     CLOSED (it accepts no searches and no writes for those few seconds): _close -> PUT _settings -> _open
+    #  2. PUT _mapping adds the subfield "lower" to every existing text field, and the dynamic template for the fields
+    #     that will appear later. a new subfield may be added to an existing field; nothing that exists is changed
+    #  3. a new subfield is filled only when a document is indexed. _update_by_query (without a script) indexes every
+    #     document again with its own unchanged _source, so the "lower" values are created for all the old events
+    #the events, their _id and their _source stay the same. running the migration twice is harmless: every step
+    #checks first whether it is needed.
+    #production alternative: reindex into a new index made by the template, then move an alias to it. here the
+    #engine reads the index by its own name, so the in-place migration keeps everything as it is.
+
+    #every text field of a mapping that has no "lower" subfield yet, as a dotted path. example: ["Hostname", "SourceImage"]
+    @staticmethod
+    def text_fields_without_lower(properties: Dict[str, Any], prefix: str = "") -> List[str]:
+        result = []
+        for name in properties:
+            definition = properties[name]
+            path = prefix + name
+            if "properties" in definition:
+                #an object field (for example "host": {"properties": {"name": ...}}): its fields are inside
+                result.extend(OpenSearchConnector.text_fields_without_lower(definition["properties"], path + "."))
+            elif definition.get("type") == "text" and EVENTS_LOWER_SUBFIELD not in definition.get("fields", {}):
+                result.append(path)
+        return result
+
+    #the same properties, with "lower" added next to "keyword" in every text field (the input is not changed).
+    #example: {"Hostname": {"type": "text", "fields": {"keyword": {...}}}}
+    #      -> {"Hostname": {"type": "text", "fields": {"keyword": {...}, "lower": {"type": "keyword", "ignore_above": 256, "normalizer": ...}}}}
+    @staticmethod
+    def properties_with_lower(properties: Dict[str, Any]) -> Dict[str, Any]:
+        result = {}
+        for name in properties:
+            definition = properties[name]
+            if "properties" in definition:
+                result[name] = {"properties": OpenSearchConnector.properties_with_lower(definition["properties"])}
+            elif definition.get("type") == "text":
+                fields = dict(definition.get("fields", {}))
+                fields[EVENTS_LOWER_SUBFIELD] = {"type": "keyword", "ignore_above": 256, "normalizer": EVENTS_NORMALIZER}
+                new_definition = dict(definition)
+                new_definition["fields"] = fields
+                result[name] = new_definition
+        return result
+
+    #step 1: adds the normalizer to the settings of the index (closes and opens the index only if it is missing)
+    def add_events_normalizer(self, events_index: str) -> bool:
+        res = self.session.get(f"{self.url}/{events_index}/_settings", timeout=self.timeout)
+        res.raise_for_status()
+        analysis = res.json()[events_index]["settings"]["index"].get("analysis", {})
+        if EVENTS_NORMALIZER in analysis.get("normalizer", {}):
+            return False        #already there
+
+        settings = {"analysis": EVENTS_TEMPLATE_BODY["settings"]["analysis"]}
+        self.session.post(f"{self.url}/{events_index}/_close", timeout=self.timeout).raise_for_status()
+        try:
+            res = self.session.put(f"{self.url}/{events_index}/_settings", data=orjson.dumps(settings), timeout=self.timeout)
+            res.raise_for_status()
+        finally:
+            #the index must be opened again even when the settings were refused
+            self.session.post(f"{self.url}/{events_index}/_open?wait_for_active_shards=1", timeout=self.timeout).raise_for_status()
+        return True
+
+    #step 2: adds "lower" to the existing text fields and the dynamic template for the future ones.
+    #the limit of fields is raised first (a dynamic setting: no need to close the index), because every "lower"
+    #is one more field (see EVENTS_TOTAL_FIELDS_LIMIT). returns the number of text fields that received "lower"
+    def add_events_lower_fields(self, events_index: str) -> int:
+        limit = {"index.mapping.total_fields.limit": EVENTS_TOTAL_FIELDS_LIMIT}
+        res = self.session.put(f"{self.url}/{events_index}/_settings", data=orjson.dumps(limit), timeout=self.timeout)
+        res.raise_for_status()
+
+        res = self.session.get(f"{self.url}/{events_index}/_mapping", timeout=self.timeout)
+        res.raise_for_status()
+        properties = res.json()[events_index]["mappings"].get("properties", {})
+        missing = self.text_fields_without_lower(properties)
+
+        body = {
+            "dynamic_templates": EVENTS_TEMPLATE_BODY["mappings"]["dynamic_templates"],
+            "properties": self.properties_with_lower(properties),
+        }
+        res = self.session.put(f"{self.url}/{events_index}/_mapping", data=orjson.dumps(body), timeout=self.timeout)
+        if res.status_code not in (200, 201):
+            raise RuntimeError(f"PUT {events_index}/_mapping returned http {res.status_code}: {res.text[:300]}")
+        return len(missing)
+
+    #step 3: indexes every document again, so the new subfields are filled. it runs as a background task in
+    #opensearch (wait_for_completion=false) and is followed until it ends. returns the task result:
+    #{"total": ..., "updated": ..., "failures": [...], "took": ms}
+    def refill_events_index(self, events_index: str, poll_seconds: float = 2.0) -> Dict[str, Any]:
+        url = (f"{self.url}/{events_index}/_update_by_query"
+               f"?conflicts=proceed&refresh=true&wait_for_completion=false&slices=auto")
+        res = self.session.post(url, timeout=self.timeout)
+        res.raise_for_status()
+        task_id = res.json()["task"]
+
+        while True:
+            res = self.session.get(f"{self.url}/_tasks/{task_id}", timeout=self.timeout)
+            res.raise_for_status()
+            task = res.json()
+            if task.get("completed"):
+                if "error" in task:
+                    raise RuntimeError(f"_update_by_query failed: {task['error']}")
+                return task.get("response", {})
+            status = task.get("task", {}).get("status", {})
+            log.info(f"refill {events_index}: {status.get('updated', 0)} / {status.get('total', '?')} documents")
+            time.sleep(poll_seconds)
+
+    #the whole migration (steps 1-3). returns a short report
+    def migrate_events_index(self, events_index: str) -> Dict[str, Any]:
+        report: Dict[str, Any] = {"index": events_index}
+        report["normalizer_added"] = self.add_events_normalizer(events_index)
+        report["text_fields_given_lower"] = self.add_events_lower_fields(events_index)
+        response = self.refill_events_index(events_index)
+        report["documents_total"] = response.get("total")
+        report["documents_updated"] = response.get("updated")
+        report["failures"] = len(response.get("failures", []))
+        report["took_ms"] = response.get("took")
+        return report
 
     #append the alert in the list and flush when the list is full
     #doc_id = fixed document _id: an alert sent again overwrites itself in opensearch instead of being duplicated

@@ -2,15 +2,13 @@ from typing import Any, Dict, List
 
 from sigma.correlations import SigmaCorrelationRule, SigmaCorrelationType, SigmaExtendedCorrelationCondition
 
-from modules.parser.translator import map_field
+from modules.parser.translator import map_field, grouping_field
 
 #format version of the stored plans: raise it when the format changes, so older plans in rules.db can be recognised
 PLAN_VERSION = 1
 
 #maximum nesting of correlations (parent -> child -> grandchild -> ...). every level adds queries per window
 MAX_CORRELATION_DEPTH = 4
-
-NUMERIC_FIELDS = ["eventid"]
 
 class CorrelationCycleError(ValueError):
     #a special kind of ValueError, raised only for a cycle (A -> B -> A).
@@ -70,13 +68,11 @@ def rule_key(found: Dict[str, Any]) -> str:
 
 #group-by fields
 
-#name of a field as used in an aggregation (see NUMERIC_FIELDS)
+#name of a field as used in an aggregation. the rule is in translator.grouping_field, so event_count (translator)
+#and temporal / value_count (the plans built here) group on exactly the same field.
+#example: "TargetUserName" -> "TargetUserName.lower", "EventID" -> "EventID"
 def aggregation_field(field_name: str) -> str:
-    if field_name.endswith(".keyword"):
-        return field_name
-    if normalize(field_name) in NUMERIC_FIELDS:
-        return field_name
-    return field_name + ".keyword"
+    return grouping_field(field_name)
 
 
 #sigma group-by names -> field names of the events index -> names used in the aggregation.

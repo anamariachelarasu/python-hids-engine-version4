@@ -4,7 +4,8 @@ from datetime import datetime
 from modules.database.rules_db import RuleRecord
 from modules.parser.correlation_plan import condition_is_met
 from modules.parser.alerts import Alert
-from modules.parser.temporal import to_iso, evaluation_window, events_filters, time_aggregations, COMPOSITE_PAGE_SIZE, terms_sources, time_value, MAX_COMPOSITE_PAGES
+from modules.parser.translator import is_keyword_field
+from modules.parser.temporal import to_iso, evaluation_window, events_filters, time_aggregations, COMPOSITE_PAGE_SIZE, terms_sources, time_value, MAX_COMPOSITE_PAGES, display_values
 
 #opensearch maximum is 40000. memory per group is about 8 bytes * precision_threshold
 PRECISION_THRESHOLD = 3000
@@ -17,17 +18,19 @@ def value_count_query(plan: Dict[str, Any], eval_window: Tuple[str, datetime, da
         "filter": events_filters(plan["query"], time_field, start, end)
     }
 
-    #an empty string is a value for a keyword field, but never a real host / user: it must not be counted.
+    #an empty string is a value for a keyword field, but never a real host / user: it must not be counted
     #a term query with "" on a numeric field would be an error, so only keyword fields get this exclusion
-    if count_field.endswith(".keyword"):
+    #(".keyword" in plans imported before the lowercase subfield, ".lower" in the new ones)
+    if is_keyword_field(count_field):
         bool_query["must_not"] = [{"term": {count_field: ""}}]
 
-    sub_aggregations = time_aggregations(time_field)
+    fields = plan["fields"]
+    #with group-by fields, time_aggregations also asks for the first event of each group (its spelling, for the alert)
+    sub_aggregations = time_aggregations(time_field, fields)
     sub_aggregations["distinct"] = {"cardinality": {"field": count_field, "precision_threshold": PRECISION_THRESHOLD}}
 
     body: Dict[str, Any] = {"size": 0, "query": {"bool": bool_query}}
 
-    fields = plan["fields"]
     if len(fields) == 0:
         #no group-by: all the events are one single group
         body["track_total_hits"] = True
@@ -64,6 +67,8 @@ def value_count_groups(os_connector: Any, events_index: str, plan: Dict[str, Any
             values = []
             for position in range(len(fields)):
                 values.append(bucket["key"]["f" + str(position)])
+            #lower-case key -> the first event's spelling
+            values = display_values(bucket, fields, values)
             groups.append(make_group(values, bucket.get("doc_count", 0), bucket))
 
         after_key = result.get("after_key")

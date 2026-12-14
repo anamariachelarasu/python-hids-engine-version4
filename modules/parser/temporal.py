@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from modules.database.rules_db import RuleRecord
 from modules.parser.alerts import Alert
 from modules.parser.correlation_plan import condition_is_met, normalize
+from modules.parser.translator import source_field
 
 #groups returned in one page of a composite aggregation
 COMPOSITE_PAGE_SIZE = 1000
@@ -139,12 +140,73 @@ def events_filters(query: str, time_field: str, start: datetime, end: datetime) 
     ]
 
 
-#the first and the last event of a group (shown in the alert)
-def time_aggregations(time_field: str) -> Dict[str, Any]:
-    return {
+#--------------------------------------------------------------------------------------------------------------------
+#the spelling shown in the alerts (case-insensitive grouping, step 3)
+#--------------------------------------------------------------------------------------------------------------------
+#the aggregations group on "<field>.lower", so the key of a group comes back in lower case:
+#    {"key": {"f0": "c:\windows\system32\svchost.exe"}, "doc_count": 1230}
+#an analyst expects the value as it is written in the events ("C:\windows\System32\svchost.exe").
+#a "top_hits" sub-aggregation returns, for every group, whole documents of that group; with size 1 and the earliest
+#event first, it returns the first event of the group, and its _source holds the original spelling.
+#"_source.includes" asks only for the group-by fields, so the answer stays small.
+DISPLAY_AGGREGATION = "display"
+
+
+#the sub-aggregation that returns the first event of a group, with only its group-by fields
+#example for fields ["SourceImage.lower", "TargetImage.lower"]:
+#  {"top_hits": {"size": 1, "sort": [{"@timestamp": {"order": "asc"}}], "_source": {"includes": ["SourceImage", "TargetImage"]}}}
+def display_aggregation(fields: List[str], time_field: str) -> Dict[str, Any]:
+    names = []
+    for field in fields:
+        names.append(source_field(field))
+    return {"top_hits": {"size": 1, "sort": [{time_field: {"order": "asc"}}], "_source": {"includes": names}}}
+
+
+#the value of a field inside a _source. a dotted name can be stored flat ({"host.name": "WS01"}) or as nested objects ({"host": {"name": "WS01"}});
+#both are accepted
+def source_value(source: Dict[str, Any], path: str) -> Any:
+    if path in source:
+        return source[path]
+    current: Any = source
+    for part in path.split("."):
+        if not isinstance(current, dict) or part not in current:
+            #none when the field is missing
+            return None
+        current = current[part]
+    return current
+
+
+#the values of a group as written in the events. key_values = the values of the bucket key (lower case).
+#each value of the first event is used only if it is the same value ignoring case; otherwise (no top_hits in the
+#answer, a field missing or a list in the event) the key value is kept. example:
+#  key_values ["c:\windows\system32\svchost.exe"], first event TargetImage "C:\windows\System32\svchost.exe"
+#  -> ["C:\windows\System32\svchost.exe"]
+def display_values(bucket: Dict[str, Any], fields: List[str], key_values: List[Any]) -> List[Any]:
+    hits = bucket.get(DISPLAY_AGGREGATION, {}).get("hits", {}).get("hits", [])
+    if len(hits) == 0:
+        return list(key_values)
+    source = hits[0].get("_source", {})
+
+    result = []
+    for position in range(len(fields)):
+        key_value = key_values[position]
+        original = source_value(source, source_field(fields[position]))
+        if isinstance(original, (str, int, float)) and normalize(original) == normalize(key_value):
+            result.append(original)
+        else:
+            result.append(key_value)
+    return result
+
+
+#the first and the last event of a group (shown in the alert); with group-by fields, also the first event's spelling
+def time_aggregations(time_field: str, fields: Optional[List[str]] = None) -> Dict[str, Any]:
+    aggregations = {
         "first_seen": {"min": {"field": time_field}},
         "last_seen": {"max": {"field": time_field}},
     }
+    if fields:
+        aggregations[DISPLAY_AGGREGATION] = display_aggregation(fields, time_field)
+    return aggregations
 
 
 #one "source" per group-by field. the names f0, f1, ... are the positions of the fields in the plan
@@ -176,7 +238,7 @@ def atomic_ref_query(ref: Dict[str, Any], eval_window: Tuple[str, datetime, date
     if after_key is not None:
         composite["after"] = after_key
 
-    body["aggs"] = {"groups": {"composite": composite, "aggs": time_aggregations(time_field)}}
+    body["aggs"] = {"groups": {"composite": composite, "aggs": time_aggregations(time_field, fields)}}
     return body
 
 
@@ -204,7 +266,7 @@ def histogram_query(query: str, fields: List[str], time_field: str, start: datet
     return {
         "size": 0,
         "query": {"bool": {"filter": events_filters(query, time_field, start, end)}},
-        "aggs": {"groups": {"composite": composite, "aggs": time_aggregations(time_field)}},
+        "aggs": {"groups": {"composite": composite, "aggs": time_aggregations(time_field, fields)}},
     }
 
 #step 1 - one referenced atomic rule: which groups have events of it in the window
@@ -257,6 +319,8 @@ def atomic_ref_groups(os_connector: Any, events_index: str, ref: Dict[str, Any],
             values = []
             for position in range(len(fields)):
                 values.append(bucket["key"]["f" + str(position)])
+            #the key is in lower case (".lower"); the values kept for the alert are the first event's spelling
+            values = display_values(bucket, fields, values)
             add_bucket(groups, values, int(bucket.get("doc_count", 0)),
                        time_value(bucket.get("first_seen")), time_value(bucket.get("last_seen")))
 
@@ -287,6 +351,9 @@ def histogram_groups(os_connector: Any, events_index: str, rule_id: str, query: 
             values = []
             for position in range(len(fields)):
                 values.append(bucket["key"]["f" + str(position)])
+            #the first bucket of a group is its earliest time bucket (composite sorts by f0, f1, ..., then t), so the
+            #values kept for the group are the spelling of its earliest event
+            values = display_values(bucket, fields, values)
             key = normalized_key(values)
             bucket_start = from_epoch_ms(int(bucket["key"]["t"]))
 

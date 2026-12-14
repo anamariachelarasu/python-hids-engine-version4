@@ -12,6 +12,39 @@ from typing import Dict, Any, Optional, List
 #correlation rule = conting results of ther rules
 
 MAX_CLAUSES = 500
+
+#every string field of an events index created with the events template has: 1) text; 2) keyword, exact; 3) keyword, lowercase
+#paths, accounts and host names are case-insensitive on windows
+GROUPING_SUBFIELD = "lower"
+NUMERIC_FIELDS = ["eventid"]
+
+
+#name of the field an aggregation groups on
+def grouping_field(index_field: str) -> str:
+    suffix = "." + GROUPING_SUBFIELD
+    if index_field.endswith(suffix):
+        return index_field
+    if index_field.endswith(".keyword"):
+        index_field = index_field[: -len(".keyword")]
+    if index_field.strip().lower() in NUMERIC_FIELDS:
+        return index_field
+    return index_field + suffix
+
+
+#name of the field inside the event document (_source) for a grouping field. the alerts show the value read from there,
+#written as in the event, not the lowercase value the aggregation grouped on
+def source_field(aggregation_field: str) -> str:
+    for suffix in ["." + GROUPING_SUBFIELD, ".keyword"]:
+        if aggregation_field.endswith(suffix):
+            return aggregation_field[: -len(suffix)]
+    return aggregation_field
+
+
+#true for a field that holds strings as keywords (exact or lowercase), where "" is a possible value
+def is_keyword_field(field_name: str) -> bool:
+    return field_name.endswith(".keyword") or field_name.endswith("." + GROUPING_SUBFIELD)
+
+
 DEFAULT_PIPELINE_PATH = Path(__file__).resolve().parent.parent / "pipelines" / "opensearch_custom.yml"
 
 #loads and returns ECS (Elastic Common Schema) Processing Pipeline from the YAML configuration
@@ -210,13 +243,9 @@ def translate_correlation_rule(corr_rule: SigmaCorrelationRule, ref_query: Optio
     if corr_rule.group_by:
         for raw_field in corr_rule.group_by:
             mapped = map_field(raw_field, schema=schema, logsource=ref_logsource)
-            #strings indexed with dynamic mapping (ingest_file) are text + .keyword subfield, terms needs the keyword
-            #(the old exception for "*.id" fields made the terms aggregation run on a text field)
-            if not mapped.endswith(".keyword"):
-                final_field = mapped + ".keyword"
-            else:
-                final_field = mapped
-            terms_list.append({"field": final_field})
+            #terms needs a keyword field, not the text field: the lowercase subfield, so the grouping ignores case
+            #for example TargetImage -> TargetImage.lower, EventID -> EventID
+            terms_list.append({"field": grouping_field(mapped)})
 
     # step 5 -- Construct OpenSearch Query DSL with aggregation
     

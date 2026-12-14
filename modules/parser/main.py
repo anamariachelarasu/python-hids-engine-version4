@@ -12,7 +12,7 @@ from modules.parser.config import load_config
 from modules.database.rules_db import RuleRecord, RulesDB
 from modules.parser.checkpoint import load_checkpoint, save_checkpoint
 from modules.parser.correlation_plan import normalize
-from modules.parser.temporal import evaluate_temporal, lookback_seconds_of
+from modules.parser.temporal import evaluate_temporal, lookback_seconds_of, DISPLAY_AGGREGATION, display_aggregation, display_values
 from modules.parser.value_count import evaluate_value_count
 from datetime import datetime, timezone, timedelta
 
@@ -188,6 +188,45 @@ def query(rule: RuleRecord, window: Optional[Tuple[str, datetime, datetime]] = N
             }
         })
     return body
+
+#the fields an event_count aggregation groups on, read from the stored query_body:
+#  {"multi_terms": {"terms": [{"field": "SourceImage.lower"}, {"field": "TargetImage.lower"}]}} -> ["SourceImage.lower", "TargetImage.lower"]
+#  {"terms": {"field": "Hostname.lower"}}                                                    -> ["Hostname.lower"]
+#  {"value_count": {"field": "_id"}} (no group-by)                                            -> []
+def event_count_fields(aggregation: Dict[str, Any]) -> List[str]:
+    fields = []
+    if "multi_terms" in aggregation:
+        for term in aggregation["multi_terms"]["terms"]:
+            fields.append(term["field"])
+    elif "terms" in aggregation:
+        fields.append(aggregation["terms"]["field"])
+    return fields
+
+
+#the request of an event_count rule for one window: the stored query on [end - lookback, end), plus a sub-aggregation
+#that returns the first event of every group, so the alert can show the values as written in the events
+#(the buckets are grouped on ".lower" and their keys are in lower case; see temporal.display_aggregation)
+def event_count_query(rule: RuleRecord, window: Tuple[str, datetime, datetime]) -> Dict[str, Any]:
+    counted_window = correlation_windows(rule, window)
+    body = query(rule, counted_window)
+    aggregation = body.get("aggs", {}).get("correlation_buckets", {})
+    fields = event_count_fields(aggregation)
+    if fields:
+        aggregation["aggs"] = {DISPLAY_AGGREGATION: display_aggregation(fields, counted_window[0])}
+    return body
+
+
+#the bucket of an event_count answer with its key replaced by the values as written in the first event.
+#example: key ["c:\windows\system32\svchost.exe", "c:\windows\system32\svchost.exe"]
+#      -> key ["C:\windows\system32\svchost.exe", "C:\windows\System32\svchost.exe"]
+def bucket_with_display_key(bucket: Dict[str, Any], fields: List[str]) -> Dict[str, Any]:
+    keys = bucket.get("key", [])
+    if not isinstance(keys, (list, tuple)):
+        keys = [keys]           #terms (one field) returns one value, multi_terms a list
+    result = dict(bucket)
+    result["key"] = display_values(bucket, fields, list(keys))
+    return result
+
 
 def execute_search(os_connector: OpenSearchConnector, events_index: str, rule: RuleRecord, query_body: Dict[str, Any]) -> Tuple[RuleRecord, Optional[Dict[str, Any]], Optional[Exception]]:
     for attempt in range(2):    
@@ -385,7 +424,7 @@ def run_window(os_connector: OpenSearchConnector, events_index: str, executor: T
     event_count_rules, temporal_rules, skipped_rules = split_correlation_rules(correlation_rules)
     report_skipped_rules(skipped_rules)
 
-    corr_futures = [executor.submit(execute_search, os_connector, events_index, r, query(r, correlation_windows(r, window))) for r in event_count_rules]
+    corr_futures = [executor.submit(execute_search, os_connector, events_index, r, event_count_query(r, window)) for r in event_count_rules]
 
     #the temporal rules are submitted now too, so they run in the worker threads at the same time as the event_count
     #requests (one temporal rule = several requests one after the other, see temporal.py)
@@ -427,17 +466,24 @@ def run_window(os_connector: OpenSearchConnector, events_index: str, executor: T
         #(correlation_windows), not the scheduler window. example: timespan 5m, interval 2m, end 02:57:26
         #   -> 02:52:26 -> 02:57:26 (5 minutes), not 02:55:26 -> 02:57:26 (2 minutes)
         _, counted_start, counted_end = correlation_windows(rule, window)
+        fields = event_count_fields(rule.query_body.get("aggs", {}).get("correlation_buckets", {}))
 
         for b in buckets:
+            #the key of the bucket is in lower case (".lower"): the alert shows the first event's spelling
+            if fields:
+                b = bucket_with_display_key(b, fields)
             corr_alert = make_correlation_alert(rule, b, time_window_start=counted_start, time_window_end=counted_end)
 
             #the same group stays above the threshold on the next ticks (the lookback windows overlap)
-            #so it is alerted once and then silenced until its events leave the lookback window
+            #so it is alerted once and then silenced until its events leave the lookback window.
+            #the values are normalized: the spelling shown comes from the FIRST event of the window, and as the window
+            #moves on, the first event (and its spelling) can change. "System32" in one window and "system32" in the
+            #next are the same group and must find the same cooldown (as temporal_cooldown_key does)
             rule_identifier = rule.rule_id if rule.rule_id else rule.title
             group_items = []
             if corr_alert.group_key:
                 for k, v in corr_alert.group_key.items():
-                    group_items.append((k, str(v)))
+                    group_items.append((k, normalize(v)))
             group_items.sort()
             key = (rule_identifier, tuple(group_items))    
             
@@ -527,12 +573,21 @@ def main(output_dir: str | Path,
             os_online  = True
             os_connector.init_index()
             print(f"Connected to OpenSearch ({cfg.url}) | Alert Index: {cfg.alerts_index}")
+
+            #the template of the events index must exist before the index is created (before the ingest below):
+            #it gives every string field a lowercase subfield "<field>.lower" used for case-insensitive grouping
+            if not os_connector.init_events_template(events_index):
+                print(f"warning: the index template for {events_index} could not be created")
+            elif os_connector.events_index_has_lower_fields(events_index) is False:
+                #the index existed before the template: its mapping has no ".lower" fields until it is migrated
+                print(f"Note: {events_index} was created before its index template and has no .lower fields yet; "
+                      f"migrate it with: python -m modules.opensearch.migrate_events_index {events_index}")
         else:
-            print("Warning: Opensearch doesn't respond.")
+            print("warning: Opensearch doesn't respond.")
 
     #abort execution if opensearch is disabled or unreachable
     if not os_online or os_connector is None:
-        print("Requirement unsatisfied: an active opensearch connection")
+        print("requirement unsatisfied: an active opensearch connection")
         if os_connector is not None:
             os_connector.close()
         return
